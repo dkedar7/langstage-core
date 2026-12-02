@@ -1487,6 +1487,22 @@ class _TurnStream:
                     type=EventType.TOOL_CALL_RESULT, message_id=item.get("message_id") or tcid,
                     tool_call_id=tcid, content=str(item["raw"]), role="tool")
 
+    @staticmethod
+    def _initial_tool_args(ev):
+        """The argument prefix in the name-bearing chunk of a streamed call."""
+        raw = getattr(ev, "raw_event", None)
+        if not isinstance(raw, dict) or raw.get("event") != "on_chat_model_stream":
+            return None
+        data = raw.get("data")
+        chunk = data.get("chunk") if isinstance(data, dict) else None
+        parts = (chunk.get("tool_call_chunks") if isinstance(chunk, dict)
+                 else getattr(chunk, "tool_call_chunks", None))
+        # The adapter opens its streaming slot from the first tool call in a chunk.
+        if not parts or not isinstance(parts[0], dict) or parts[0].get("name") != ev.tool_call_name:
+            return None
+        prefix = parts[0].get("args")
+        return prefix if isinstance(prefix, str) and prefix else None
+
     async def events(self):
         if not _is_resume_run(self.run_input):
             # A turn stopped mid-tool left calls without results (gh #237).
@@ -1497,9 +1513,22 @@ class _TurnStream:
         _install_run_failure_capture()
         failure: list = []
         _ACTIVE_RUNS[id(self.run_input)] = failure
+        from ag_ui.core import EventType, ToolCallArgsEvent
+
+        pending_start = None
         try:
             async for ev in self.agent.run(self.run_input):
                 t = type(ev).__name__
+                if pending_start is not None:
+                    start, prefix = pending_start
+                    pending_start = None
+                    # Some adapter versions may begin forwarding the prefix themselves.
+                    # Don't repeat the delta if it came from this same source chunk.
+                    forwarded = (t == "ToolCallArgsEvent" and ev.tool_call_id == start.tool_call_id
+                                 and ev.delta == prefix and ev.raw_event == start.raw_event)
+                    if not forwarded:
+                        yield ToolCallArgsEvent(type=EventType.TOOL_CALL_ARGS,
+                                                tool_call_id=start.tool_call_id, delta=prefix)
                 if t == "RawEvent":
                     self._on_raw(getattr(ev, "event", None))
                 elif t in ("StepFinishedEvent", "MessagesSnapshotEvent", "RunErrorEvent"):
@@ -1530,6 +1559,10 @@ class _TurnStream:
                         continue  # already announced from the checkpoint; don't repeat it
                     if tcid is not None and t in ("ToolCallStartEvent", "ToolCallChunkEvent"):
                         self.call_ids.add(tcid)
+                    if t == "ToolCallStartEvent":
+                        prefix = self._initial_tool_args(ev)
+                        if prefix:
+                            pending_start = (ev, prefix)
                 elif t == "ToolCallResultEvent":
                     tcid = getattr(ev, "tool_call_id", None)
                     if tcid in self._synth_result_ids:
