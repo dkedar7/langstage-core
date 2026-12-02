@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.71] - 2026-12-02
+
+### Fixed
+- **Tool-call args survive a model that streams the whole call in one chunk
+  (gh #259).** ag-ui-langgraph emits `TOOL_CALL_START` for the chunk that carries the
+  tool's name and never forwards that chunk's `args`. `langchain-ollama` sends a call's
+  name and all of its args in one chunk, so `tool_start.args` was `{}` (the web tool
+  card showed no arguments, `chat --json` reported `"args": {}`), and a name chunk
+  carrying part of the args lost that part. The shared turn stream now recovers the
+  start chunk's args from the event's `raw_event` and sends them as the call's first
+  `TOOL_CALL_ARGS`, on both frame wires and the served AG-UI endpoint. OpenAI and
+  Anthropic, which send `""` on the name chunk, are unchanged. If a later
+  ag-ui-langgraph forwards those args itself, they are not counted twice.
+
 ## [1.0.70] - 2026-11-26
 
 ### Fixed

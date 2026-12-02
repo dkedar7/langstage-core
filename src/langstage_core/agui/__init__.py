@@ -1091,6 +1091,35 @@ async def _answer_cancelled_tool_calls(agent, thread_id) -> list:
         return []
 
 
+def _start_chunk_args(ev) -> str:
+    """The args carried by the chunk that started a tool call, or ``""`` (gh #259).
+
+    ``ToolCallStartEvent`` keeps the model's stream event as ``raw_event``; its chunk's
+    ``tool_call_chunks`` hold the call's name, id and, for models that send the whole
+    call at once, all of its args. The chunk is matched by call id, else by name.
+    """
+    import json
+
+    raw = getattr(ev, "raw_event", None)
+    data = raw.get("data") if isinstance(raw, dict) else None
+    chunk = data.get("chunk") if isinstance(data, dict) else None
+    if chunk is None:
+        return ""
+    chunks = (chunk.get("tool_call_chunks") if isinstance(chunk, dict)
+              else getattr(chunk, "tool_call_chunks", None)) or []
+    chunks = [c for c in chunks if isinstance(c, dict)]
+    match = ([c for c in chunks if c.get("id") == ev.tool_call_id]
+             or [c for c in chunks if c.get("name") == ev.tool_call_name])
+    if not match:
+        return ""
+    args = match[0].get("args")
+    if isinstance(args, str):
+        return args
+    if isinstance(args, dict) and args:
+        return json.dumps(args)
+    return ""
+
+
 class _TurnStream:
     """Drive ``agent.run(run_input)`` and surface **finished** messages as real AG-UI
     events at the step that produced them: the one place both ``iter_*`` wires and the
@@ -1137,6 +1166,9 @@ class _TurnStream:
         self._synth_text_ids: set = set()
         self._synth_call_ids: set = set()
         self._synth_result_ids: set = set()
+        # tool_call_id -> the args recovered from its START chunk (gh #259), so a
+        # later ag-ui-langgraph that forwards them itself isn't counted twice.
+        self._seeded_args: dict = {}
         # tool_call_ids whose checkpoint ToolMessage has status="error". The AG-UI
         # ToolCallResultEvent has no status field, so the iter_* mappings read it here.
         self.errored_result_ids: set = set()
@@ -1530,6 +1562,22 @@ class _TurnStream:
                         continue  # already announced from the checkpoint; don't repeat it
                     if tcid is not None and t in ("ToolCallStartEvent", "ToolCallChunkEvent"):
                         self.call_ids.add(tcid)
+                    if t == "ToolCallArgsEvent" and tcid in self._seeded_args:
+                        if getattr(ev, "delta", None) == self._seeded_args.pop(tcid):
+                            continue  # the START chunk's args, already sent below
+                    if t == "ToolCallStartEvent":
+                        yield ev
+                        # ag-ui-langgraph drops the args that arrive on the same chunk
+                        # as the tool's name. A model that streams a whole call in one
+                        # chunk (langchain-ollama) then reports no args at all (gh #259).
+                        seed = _start_chunk_args(ev)
+                        if seed:
+                            from ag_ui.core import EventType, ToolCallArgsEvent
+
+                            self._seeded_args[tcid] = seed
+                            yield ToolCallArgsEvent(
+                                type=EventType.TOOL_CALL_ARGS, tool_call_id=tcid, delta=seed)
+                        continue
                 elif t == "ToolCallResultEvent":
                     tcid = getattr(ev, "tool_call_id", None)
                     if tcid in self._synth_result_ids:
