@@ -247,18 +247,39 @@ class InvalidDecisionError(ValueError):
     """
 
 
+def is_hitl_request_value(value: Any) -> bool:
+    """Whether a graph's own interrupt value has the HumanInTheLoopMiddleware shape.
+
+    A ``HITLRequest`` always carries both an ``action_requests`` list and a
+    ``review_configs`` list, and every action names its tool (``name``). Testing for
+    the ``action_requests`` key alone also matched a graph's own
+    ``interrupt({"action_requests": ...})``, whose answers were then refused or
+    rewritten although they're the graph's to read (gh #262).
+    """
+    if not isinstance(value, dict):
+        return False
+    actions = value.get("action_requests")
+    configs = value.get("review_configs")
+    return (
+        isinstance(actions, list)
+        and isinstance(configs, list)
+        and all(isinstance(a, dict) and isinstance(a.get("name"), str) for a in actions)
+    )
+
+
 def _is_hitl_request(value: Any) -> bool:
     """Whether ``value`` is a HumanInTheLoopMiddleware request.
 
-    The graph's own value is one when it's a dict keyed ``action_requests``. An
-    ``interrupt`` frame always has that key, because the wire normalizes every
-    interrupt into the same shape, so a frame says which it was in ``hitl`` (since
-    1.0.70, gh #257). A frame without the key (an older core) keeps the shape test.
+    The graph's own value is one when it has the ``HITLRequest`` shape
+    (:func:`is_hitl_request_value`). An ``interrupt`` frame always has
+    ``action_requests``, because the wire normalizes every interrupt into the same
+    shape, so a frame says which it was in ``hitl`` (since 1.0.70, gh #257). A frame
+    without the flag (an older core) gets the shape test.
     """
     if not (isinstance(value, dict) and isinstance(value.get("action_requests"), list)):
         return False
     flag = value.get("hitl")
-    return flag if isinstance(flag, bool) else True
+    return flag if isinstance(flag, bool) else is_hitl_request_value(value)
 
 
 def _allowed_for(i: int, action: Any, interrupt: dict) -> list:

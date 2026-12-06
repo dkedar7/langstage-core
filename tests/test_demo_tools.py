@@ -132,8 +132,9 @@ async def test_interrupt_frame_event_wire():
     assert interrupts, f"no interrupt frame: {[f.get('type') for f in frames]}"
     assert not any(f.get("type") == "error" for f in frames)
     assert interrupts[0]["action_requests"] == [
-        {"action": "ask_user", "args": {"question": "What should I call you?"}}
+        {"name": "ask_user", "action": "ask_user", "args": {"question": "What should I call you?"}}
     ]
+    assert interrupts[0]["hitl"] is True  # the HITLRequest shape (gh #262)
     assert "respond" in interrupts[0]["allowed_decisions"]
 
 

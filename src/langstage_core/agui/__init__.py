@@ -1883,12 +1883,9 @@ async def _resume_input_fields(agent, thread_id, resume) -> dict:
         # rewritten to the canonical verb the middleware reads; it would otherwise
         # raise on it. Any other interrupt (a legacy HumanInterrupt list, a custom
         # ``interrupt(...)``) gets the payload verbatim: that graph reads its own words.
-        from ..resume import canonicalize_resume
+        from ..resume import canonicalize_resume, is_hitl_request_value
 
-        if pending and all(
-            isinstance(getattr(p, "value", None), dict) and "action_requests" in p.value
-            for p in pending
-        ):
+        if pending and all(is_hitl_request_value(getattr(p, "value", None)) for p in pending):
             resume = canonicalize_resume(resume)
     if _supports_agui_resume(agent):
         interrupt_id = getattr(pending[0], "id", None) if len(pending) == 1 else None
@@ -1947,7 +1944,8 @@ async def _decode_interrupt(ev, agent, thread_id, cache: dict):
     ``on_interrupt`` event — the one decoder both ``iter_*`` wires share.
 
     ``hitl`` is True only when the source value is a HumanInTheLoopMiddleware request
-    (a dict keyed ``action_requests``). Every frame is normalized into that shape, so
+    (the ``HITLRequest`` shape: ``action_requests`` and ``review_configs`` lists, each
+    action named; gh #262). Every frame is normalized into that shape, so
     the frame alone can't tell a legacy ``HumanInterrupt`` list or a custom
     ``interrupt(...)`` apart from a middleware request; ``decision_problems`` reads
     this flag to check only what the middleware itself checks (gh #257).
@@ -1979,8 +1977,10 @@ async def _decode_interrupt(ev, agent, thread_id, cache: dict):
     raw_value = _interrupt_raw_value(ev, cache["pending"])
     if raw_value is not None:
         decisions = _normalize_interrupt(raw_value)[2]
+    from ..resume import is_hitl_request_value
+
     source = raw_value if raw_value is not None else payload
-    hitl = isinstance(source, dict) and "action_requests" in source
+    hitl = is_hitl_request_value(source)
     return action_requests, review_configs, decisions, hitl
 
 
