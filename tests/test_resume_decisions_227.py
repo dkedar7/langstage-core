@@ -83,8 +83,9 @@ def test_other_interrupts_are_not_checked():
 
 
 def test_top_level_allowed_decisions_are_used_without_review_configs():
-    # An interrupt frame-like dict carrying only the union.
-    frame = {"action_requests": [{"name": "t"}], "allowed_decisions": ["approve"]}
+    # An interrupt frame-like dict carrying only the union. Every frame has a
+    # review_configs list; with named actions that is the HITLRequest shape (gh #262).
+    frame = {"action_requests": [{"name": "t"}], "review_configs": [], "allowed_decisions": ["approve"]}
     assert decision_problems(_d({"type": "approve"}), frame) == []
     assert decision_problems(_d({"type": "reject"}), frame)
 
