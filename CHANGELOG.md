@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.72] - 2026-12-05
+
+### Fixed
+- **Your own `interrupt({...})` with an `action_requests` key gets its answer verbatim
+  (gh #262).** Core took any interrupt dict with an `action_requests` key for a
+  HumanInTheLoopMiddleware request, so such a graph's own answers (`"yes"`,
+  `{"ok": true}`) were refused with `InvalidDecisionError`, `{"type": "accept"}` reached
+  it rewritten to `approve`, and `TaskRunner.resume` refused the same answers. Only the
+  real `HITLRequest` shape (`action_requests` and `review_configs` lists, each action
+  with a `name`) is checked and canonicalized now, and only it sets the frame's
+  `hitl` flag. The keyless demo's "ask me" approval now has that shape (each action
+  gains `name` beside `action`, plus `review_configs`), so it is still checked on every
+  surface, as before.
+
 ## [1.0.71] - 2026-12-02
 
 ### Fixed

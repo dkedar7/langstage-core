@@ -84,12 +84,21 @@ INTERRUPT_TRIGGER = "ask me"
 # as a regression fixture (the extraction frame's data is stable across runs).
 _DEMO_ANSWER = "42"
 
-# A HumanInterrupt-shaped payload for the "ask me" path. `_normalize_interrupt`
-# (agui) turns a dict already keyed `action_requests` into a populated interrupt
-# frame, so a caller sees a real action request + allowed decisions to resume with.
+# The "ask me" approval has HumanInTheLoopMiddleware's HITLRequest shape (named
+# actions plus review_configs), so every surface checks answers to it the way it
+# checks a real middleware approval. A graph's own `interrupt({...})` without that
+# shape is not checked and gets its answer verbatim (gh #262). `action` is kept for
+# readers that showed it before `name` was added.
 _INTERRUPT_REQUEST: dict[str, Any] = {
     "action_requests": [
-        {"action": "ask_user", "args": {"question": "What should I call you?"}}
+        {
+            "name": "ask_user",
+            "action": "ask_user",
+            "args": {"question": "What should I call you?"},
+        }
+    ],
+    "review_configs": [
+        {"action_name": "ask_user", "allowed_decisions": ["respond", "approve"]}
     ],
     "allowed_decisions": ["respond", "approve"],
 }
