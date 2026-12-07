@@ -419,6 +419,14 @@ def _get_dotted(data: dict, dotted_key: str) -> Any:
     return node
 
 
+def _display_path(path: Any) -> str:
+    """``path`` as ``./rel`` when it sits below the cwd, else as given."""
+    try:
+        return "./" + Path(path).resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except (ValueError, OSError):
+        return str(path)
+
+
 def _flatten_toml_keys(data: dict, prefix: str = "") -> list[str]:
     """Dotted leaf keys of a parsed TOML dict: ``{"ui": {"theme": "x"}}`` -> ``["ui.theme"]``.
 
@@ -937,6 +945,34 @@ class HostConfig:
                 "message": msg,
             })
         return issues
+
+    def no_spec_reasons(self) -> list[str]:
+        """Why no agent spec resolved, when a config file tried to name one (gh #264).
+
+        One line per unknown TOML key that was probably meant to be the spec: anything
+        under ``[agent]`` / ``[agents]``, or a ``spec`` / ``agent_spec`` key anywhere.
+        For example ``./langstage.toml has agent.spce (did you mean agent.spec?)``.
+        Empty when a spec resolved or nothing looks like one, so a surface can add these
+        to its "no agent spec" error instead of a hint to add a key the user already wrote.
+        """
+        if getattr(self, "agent_spec", None):
+            return []
+        files = getattr(self, "_toml_files", None) or []
+        out: list[str] = []
+        for issue in self.config_issues():
+            if issue.get("kind") != "unknown_toml_key":
+                continue
+            key = issue["key"]
+            parts = key.split(".")
+            if parts[0] not in ("agent", "agents") and parts[-1] not in ("spec", "agent_spec"):
+                continue
+            where = next(
+                (p for p, d in reversed(files) if _get_dotted(d, key) is not None), None
+            )
+            shown = _display_path(where) if where else "langstage.toml"
+            hint = issue.get("did_you_mean") or "agent.spec"
+            out.append(f"{shown} has {key} (did you mean {hint}?)")
+        return out
 
     def config_dict(
         self,
