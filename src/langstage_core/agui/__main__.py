@@ -347,11 +347,21 @@ def _main(argv: list[str] | None = None) -> int:
     spec: str | None = DEMO_SPECS[args.demo] if args.demo else cfg.agent_spec
 
     if not spec:
-        print(
-            "error: no agent spec — pass --agent, --demo, set LANGSTAGE_AGENT_SPEC, "
-            "or add [agent].spec to langstage.toml",
-            file=sys.stderr,
-        )
+        # A config file that tried to name the agent with the wrong key says so, instead
+        # of a hint to add the key the user thinks they already wrote (gh #264).
+        reasons = cfg.no_spec_reasons()
+        if reasons:
+            safe_print(
+                "error: no agent spec — " + "; ".join(reasons)
+                + '. The spec goes in the [agent] table: [agent] spec = "path/to/agent.py:graph"',
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "error: no agent spec — pass --agent, --demo, set LANGSTAGE_AGENT_SPEC, "
+                "or add [agent].spec to langstage.toml",
+                file=sys.stderr,
+            )
         # No spec is a "can't run" failure on every command (ADR 0007). A bare 2 here
         # let a CI gate read an unconfigured agent as a benign HITL pause — fail-open
         # (gh #174).

@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.73] - 2026-12-07
+
+### Fixed
+- **`langstage-agui` names a typo'd agent key instead of a bare "no agent spec" (gh #264).**
+  With `[agent] spce`, a top-level `spec` or an `[agents]` table in `langstage.toml`, no
+  spec resolved and `--verify`, `-m` and serve said only "add [agent].spec to
+  langstage.toml". They now say which key was ignored and where, for example
+  `error: no agent spec — ./langstage.toml has agent.spce (did you mean agent.spec?)`.
+  The lines come from a new shared helper, `HostConfig.no_spec_reasons()`, that any
+  surface can add to its own "no agent spec" error. The exit code is still 1.
+
 ## [1.0.72] - 2026-12-05
 
 ### Fixed
