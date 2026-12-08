@@ -1788,6 +1788,9 @@ async def _check_resume(agent, thread_id, resume, *, validate: bool = True) -> l
       on its last answer, e.g. under an older version) gets an empty state update,
       which drops the stale answer; the paused step runs again and takes this one.
 
+    - **Nothing to resume:** a thread with no pending interrupt and no next step
+      raises :class:`~langstage_core.resume.NothingToResumeError` (gh #266).
+
     Best-effort like :func:`_pending_interrupts`: an agent without a ``.graph``, a
     graph without a checkpointer, or a failed read checks nothing.
     """
@@ -1802,6 +1805,18 @@ async def _check_resume(agent, thread_id, resume, *, validate: bool = True) -> l
         return []
     tasks = getattr(state, "tasks", None) or ()
     pending = [i for t in tasks for i in (getattr(t, "interrupts", None) or ())]
+    if not pending and not getattr(state, "next", None):
+        # Nothing is paused: the approval was already answered (a double click, a
+        # second tab, a retry) or the thread is unknown (a restart dropped the
+        # in-memory checkpoint). Resuming would be a blank turn or run the graph from
+        # START with no prompt, reported as "complete" (gh #266).
+        from ..resume import NothingToResumeError
+
+        raise NothingToResumeError(
+            f"nothing to resume: thread {thread_id!r} is not paused on an interrupt "
+            "(it may already have been answered, or the server restarted). "
+            "Send a new message instead."
+        )
     if validate and len(pending) == 1:
         from ..resume import InvalidDecisionError, decision_problems
 

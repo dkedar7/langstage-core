@@ -247,6 +247,17 @@ class InvalidDecisionError(ValueError):
     """
 
 
+class NothingToResumeError(InvalidDecisionError):
+    """A resume for a thread that isn't paused on an interrupt (gh #266).
+
+    The approval was already answered (a double-clicked Approve, a second tab, a client
+    retry) or the thread is unknown (a restart dropped the in-memory checkpoint).
+    Raised like :class:`InvalidDecisionError`, before the graph runs: resuming would
+    otherwise be a blank turn, or a run from START with no prompt, reported as
+    ``complete``.
+    """
+
+
 def is_hitl_request_value(value: Any) -> bool:
     """Whether a graph's own interrupt value has the HumanInTheLoopMiddleware shape.
 

@@ -47,6 +47,7 @@ from .resume import (
     DECISION_ALIASES,
     DECISION_VERBS,
     InvalidDecisionError,
+    NothingToResumeError,
     create_resume_input,
     decision_problems,
     is_allowed_decision,
@@ -91,6 +92,7 @@ __all__ = [
     "is_allowed_decision",
     "decision_problems",
     "InvalidDecisionError",
+    "NothingToResumeError",
     # Extractors (ToolExtractor protocol + reusable built-ins)
     "ToolExtractor",
     "ThinkToolExtractor",
