@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.74] - 2026-12-08
+
+### Fixed
+- **A resume for a thread that isn't paused is refused, not reported complete (gh #266).**
+  A second Approve (a double click, a second tab, a client retry) was a blank
+  `complete` turn. After a restart dropped the in-memory checkpoint, Approve ran the
+  agent from the start with no prompt. Both also printed the deprecated-wire warning.
+  `resume=` on such a thread now ends with an `error` frame (`RUN_ERROR` when served):
+  `nothing to resume: thread 's1' is not paused on an interrupt …`. The graph doesn't
+  run and nothing is saved. The error is a new `NothingToResumeError`, a subclass of
+  `InvalidDecisionError`.
+
 ## [1.0.73] - 2026-12-07
 
 ### Fixed

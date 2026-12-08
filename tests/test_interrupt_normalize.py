@@ -359,8 +359,10 @@ def test_resume_uses_the_standard_resume_field_when_supported():
     (entry,) = fields["resume"]
     assert entry.status == "resolved" and entry.payload == {"ok": True}
     assert entry.interrupt_id
-    # nothing pending -> the legacy wire, unchanged behavior
-    fresh = asyncio.run(_resume_input_fields(agent, "never-interrupted", {"ok": True}))
-    assert fresh == {"forwarded_props": {"command": {"resume": {"ok": True}}}}
+    # nothing pending -> refused, never sent on any wire (gh #266)
+    from langstage_core import NothingToResumeError
+
+    with pytest.raises(NothingToResumeError):
+        asyncio.run(_resume_input_fields(agent, "never-interrupted", {"ok": True}))
     # no resume -> no command at all
     assert asyncio.run(_resume_input_fields(agent, "r144-wire", None)) == {"forwarded_props": {}}
