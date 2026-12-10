@@ -419,6 +419,22 @@ def _get_dotted(data: dict, dotted_key: str) -> Any:
     return node
 
 
+def http_url(host: str, port: Any, path: str = "/") -> str:
+    """``http://host:port/path`` with an IPv6 literal bracketed (gh #268).
+
+    ``::1`` becomes ``http://[::1]:8050/``, the RFC 3986 form; ``http://::1:8050/``
+    is not a valid URL. A host already in brackets, a name or an IPv4 address is
+    used as given.
+    """
+    host = str(host)
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    path = path or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    return f"http://{host}:{port}{path}"
+
+
 def _display_path(path: Any) -> str:
     """``path`` as ``./rel`` when it sits below the cwd, else as given."""
     try:
