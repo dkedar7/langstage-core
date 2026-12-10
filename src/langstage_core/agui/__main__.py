@@ -454,7 +454,9 @@ def _main(argv: list[str] | None = None) -> int:
         return _run_message(graph, args.message, as_json=args.as_json, config=run_config)
 
     name = args.name or (DEMO_NAMES[args.demo] if args.demo else DEFAULT_AGENT_NAME)
-    url = f"http://{cfg.host}:{cfg.port}{args.path}"
+    from ..host import http_url
+
+    url = http_url(cfg.host, cfg.port, args.path)  # [::1] for IPv6 (gh #268)
     # Build the agent BEFORE binding and before the banner. A spec that loads but isn't
     # a runnable graph (a StateGraph nobody called .compile() on, `graph = 42`) was only
     # rejected inside serve() -> build_app() -> build_agent(), after the "Serving … at

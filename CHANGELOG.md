@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.75] - 2026-12-10
+
+### Fixed
+- **`langstage-agui` prints a valid URL for an IPv6 host (gh #268).** With `--host ::1`
+  (or `::`, `LANGSTAGE_HOST`, `[server] host`) the `Serving … at` banner and the
+  `cannot serve at` error said `http://::1:8050/`, which browsers and clients reject.
+  They now say `http://[::1]:8050/`. The new `langstage_core.host.http_url(host, port,
+  path)` builds the URL, so any surface can print the same form.
+
 ## [1.0.74] - 2026-12-08
 
 ### Fixed
