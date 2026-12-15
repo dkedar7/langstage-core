@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.76] - 2026-12-15
+
+### Fixed
+- **No upstream deprecation warning on the first turn (gh #270).** With langchain 1.7,
+  the first turn of every process printed a `LangChainDeprecationWarning` about
+  `internal_call_metadata()` from inside `ag_ui_langgraph` (and, with warnings on,
+  langgraph's `get_config_jsonschema` one too), even for `langstage chat --demo`.
+  `build_agent` now hides deprecation warnings raised by the adapter's own modules.
+  Deprecations in your agent code still show. Streaming was never affected.
+
 ## [1.0.75] - 2026-12-10
 
 ### Fixed

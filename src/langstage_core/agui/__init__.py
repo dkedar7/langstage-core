@@ -97,6 +97,24 @@ def ensure_available() -> None:
         raise RuntimeError(_IMPORT_HINT) from e
 
 
+def _quiet_adapter_deprecations() -> None:
+    """Keep deprecation warnings raised inside ``ag_ui_langgraph`` off the user's stderr.
+
+    The adapter calls LangChain/LangGraph APIs that upstream has deprecated (langchain
+    1.7's ``internal_call_metadata()``, langgraph's ``get_config_jsonschema``), so the
+    first turn of every process printed a warning naming code the user never wrote
+    (gh #270). Scoped to deprecations attributed to the adapter's own modules: a
+    deprecation in the user's agent code still shows. Re-applied on each
+    :func:`build_agent` so it stays ahead of LangChain's own "default" filter, which
+    ``langchain_core`` installs at import.
+    """
+    import warnings
+
+    warnings.filterwarnings(
+        "ignore", category=DeprecationWarning, module=r"ag_ui_langgraph(\.|$)"
+    )
+
+
 def _is_langgraph_agent(obj: Any) -> bool:
     """True if obj is already an ``ag_ui_langgraph.LangGraphAgent`` (has the
     adapter contract), so callers may pass a prebuilt agent through."""
@@ -251,6 +269,7 @@ def build_agent(
         from ag_ui_langgraph import LangGraphAgent
     except ImportError as e:  # pragma: no cover - exercised only without the extra
         raise RuntimeError(_IMPORT_HINT) from e
+    _quiet_adapter_deprecations()
     # Accept the library's headline input form — a `module:attr` / `path/to/file.py:attr`
     # spec string — not just a compiled graph, so the Python one-shot surface matches
     # the CLI (`langstage-agui --agent my_agent.py:graph`). Passing a spec used to fail
