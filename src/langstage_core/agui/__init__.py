@@ -1807,8 +1807,11 @@ async def _check_resume(agent, thread_id, resume, *, validate: bool = True) -> l
       on its last answer, e.g. under an older version) gets an empty state update,
       which drops the stale answer; the paused step runs again and takes this one.
 
-    - **Nothing to resume:** a thread with no pending interrupt and no next step
-      raises :class:`~langstage_core.resume.NothingToResumeError` (gh #266).
+    - **Nothing to resume:** a thread with no pending interrupt raises
+      :class:`~langstage_core.resume.NothingToResumeError` (gh #266), whether or not it
+      has a next step: after an errored turn ``next`` is the failed node, and resuming
+      dropped the answer and ran that node again (gh #272). Retrying an errored turn is
+      ``continue_run=True``.
 
     Best-effort like :func:`_pending_interrupts`: an agent without a ``.graph``, a
     graph without a checkpointer, or a failed read checks nothing.
@@ -1824,11 +1827,12 @@ async def _check_resume(agent, thread_id, resume, *, validate: bool = True) -> l
         return []
     tasks = getattr(state, "tasks", None) or ()
     pending = [i for t in tasks for i in (getattr(t, "interrupts", None) or ())]
-    if not pending and not getattr(state, "next", None):
+    if not pending:
         # Nothing is paused: the approval was already answered (a double click, a
-        # second tab, a retry) or the thread is unknown (a restart dropped the
-        # in-memory checkpoint). Resuming would be a blank turn or run the graph from
-        # START with no prompt, reported as "complete" (gh #266).
+        # second tab, a retry), the thread is unknown (a restart dropped the in-memory
+        # checkpoint), or its last run errored. Resuming would be a blank turn, run the
+        # graph from START with no prompt (gh #266), or drop the answer and re-run the
+        # failed node (gh #272), each reported as "complete".
         from ..resume import NothingToResumeError
 
         raise NothingToResumeError(

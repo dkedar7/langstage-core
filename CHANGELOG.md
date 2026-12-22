@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.77] - 2026-12-22
+
+### Fixed
+- **An answer after an errored turn is refused, not a silent retry (gh #272).** The
+  #266 guard let `resume=` through when the thread had a next step, and a thread whose
+  last run errored has one: the node that failed. So a second answer to an approval
+  that had already run (a double click, a second tab, or a Reject sent after the
+  follow-up model call failed) was dropped, the failed node ran again, and the turn
+  reported `complete`. A `resume=` for a thread with no pending interrupt now raises
+  `NothingToResumeError` in every case, and nothing runs. To retry an errored turn,
+  use `continue_run=True` (`SessionAdapter.submit_continue`, `TaskRunner.retry`).
+
 ## [1.0.76] - 2026-12-15
 
 ### Fixed
