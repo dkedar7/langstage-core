@@ -958,6 +958,27 @@ def _reasoning_events(reasoning_id: str, text: str) -> list:
     ]
 
 
+def _update_message(m):
+    """A message from a step's ``updates`` payload as a LangChain message, or None.
+
+    The adapter serializes them (``{"type": "ai", "id": ..., "tool_calls": ...}``).
+    Only a message with an id is kept: the checkpoint stores it under that id, which
+    is how _flush tells whether the checkpoint has caught up.
+    """
+    if isinstance(m, dict):
+        if m.get("id") is None or m.get("type") not in ("ai", "tool", "human", "system"):
+            return None
+        try:
+            from langchain_core.messages import messages_from_dict
+
+            return messages_from_dict([{"type": m["type"], "data": m}])[0]
+        except Exception:  # noqa: BLE001 - an odd payload; the checkpoint still has it
+            return None
+    if getattr(m, "id", None) is None or getattr(m, "type", None) not in ("ai", "tool", "human", "system"):
+        return None
+    return m
+
+
 def _as_snapshot_message(m):
     """Adapt a checkpoint (LangChain) message to the attribute shape
     :func:`_snapshot_items` walks (the ag-ui ``MessagesSnapshotEvent`` message shape):
@@ -1199,6 +1220,12 @@ class _TurnStream:
         # not whichever step is current when the late read finally sees it.
         self._node_by_message: dict[str, str] = {}
         self._node_by_call: dict[str, str] = {}
+        # The messages each top-level step returned, from its ``updates`` payload, by
+        # id, until the checkpoint shows them (gh #273). Under an async saver the read
+        # in _flush can miss the step that just finished, so a finished AIMessage's
+        # tool calls surfaced only as the tools finished: in completion order, with no
+        # running card. _flush adds these to what the checkpoint returns.
+        self._update_messages: dict[str, Any] = {}
         # Every message id one model call streamed its chunks under, by the call's run
         # id (gh #242). One call is one message, but its chunks need not share an id.
         self._chunk_ids_by_run: dict[str, set] = {}
@@ -1276,6 +1303,16 @@ class _TurnStream:
                     if tcid is not None:
                         self._node_by_call.setdefault(str(tcid), node)
 
+    def _keep_update_messages(self, node, update) -> None:
+        """Keep the messages one top-level step returned, until the checkpoint has them."""
+        if not isinstance(node, str) or not node or node.startswith("__"):
+            return
+        msgs = update.get("messages")
+        for m in msgs if isinstance(msgs, (list, tuple)) else (msgs,):
+            msg = _update_message(m)
+            if msg is not None:
+                self._update_messages.setdefault(str(msg.id), msg)
+
     def _on_raw(self, raw) -> None:
         """Read node attribution off the adapter's RawEvents (gh #188).
 
@@ -1302,13 +1339,16 @@ class _TurnStream:
             self._note_update(node, data.get("output"))
         elif kind == "on_chain_stream" and not node:
             chunk = data.get("chunk")
+            namespace: Any = ()
             # ``(namespace, {node: update})`` with subgraphs=True; a bare dict without.
             if isinstance(chunk, (list, tuple)) and len(chunk) == 2 and isinstance(chunk[1], dict):
-                chunk = chunk[1]
+                namespace, chunk = chunk
             if isinstance(chunk, dict):
                 for name, update in chunk.items():
                     if isinstance(update, dict):
                         self._note_update(name, update)
+                        if not namespace:  # a subgraph's own writes: see gh #240
+                            self._keep_update_messages(name, update)
 
     def _note_model_ids(self, run_id, *messages) -> None:
         """Record the id of a model call's chunk (or its finished message) under the
@@ -1459,6 +1499,15 @@ class _TurnStream:
         if self._pre_ids is None:
             return
         msgs = await self._checkpoint_messages()
+        if msgs is None:
+            return
+        if self._update_messages:
+            # What the finished steps returned that the checkpoint doesn't show yet: an
+            # async saver's write can land after the step's StepFinishedEvent (gh #273).
+            have = {str(m.id) for m in msgs if getattr(m, "id", None) is not None}
+            for mid in [k for k in self._update_messages if k in have]:
+                del self._update_messages[mid]
+            msgs = list(msgs) + list(self._update_messages.values())
         if not msgs:
             return
         new = [
