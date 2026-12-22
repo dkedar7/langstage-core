@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.78] - 2026-12-22
+
+### Fixed
+- **Under an async SQLite checkpointer, a finished message's tool calls start when its
+  step ends (gh #273).** When a node returned a finished (non-token-streamed)
+  `AIMessage` with tool calls, and the graph ran on `AsyncSqliteSaver` (what the web
+  stage attaches to a bring-your-own agent by default), each `tool_start` came only
+  when its tool finished, paired with its `tool_end`. So parallel calls arrived in
+  completion order, and a slow tool showed no running card. The checkpoint read after
+  the step could miss a write that hadn't landed yet. The step's own `updates`
+  payload now fills the gap until the checkpoint catches up, so every saver gives the
+  same frames as the in-memory one: each `tool_start` in the order the message asked,
+  as soon as the step ends.
+
 ## [1.0.77] - 2026-12-22
 
 ### Fixed
