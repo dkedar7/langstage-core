@@ -267,6 +267,8 @@ async def test_collectors_agree_on_interrupt():
     ev = await collect_event_frames(build_agent(create_tool_demo_agent()), "ask me", "e")
     ch = await collect_chunk_frames(build_agent(create_tool_demo_agent()), "ask me", "c")
     assert ev.outcome == ch.outcome == "interrupted"
+    # Two runs, so two interrupt ids (gh #278); everything else is the same.
+    assert ev.interrupt.pop("interrupt_id") and ch.interrupt.pop("interrupt_id")
     assert ev.interrupt == ch.interrupt
     assert "type" not in ev.interrupt and ev.interrupt["action_requests"]
 

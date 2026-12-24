@@ -137,10 +137,17 @@ class DisplayInlineExtractor:
     Handles formats:
         - JSON string with display_type, data, title, status keys
         - Dict with the same keys (if already parsed)
+
+    The shape: ``display_type`` (``"html"``, ``"image"``, ``"plotly"``, ``"dataframe"``,
+    ``"pdf"``, ``"json"``, ...) and ``data`` are what a surface renders; ``title`` and
+    ``status`` are optional. ``match_by_shape`` means a tool of any name that returns
+    this shape (as its content, or as its ``content_and_artifact`` artifact) gets the
+    card too, not only one named ``display_inline`` (gh langstage#260).
     """
 
     tool_name = "display_inline"
     extracted_type = "display_inline"
+    match_by_shape = True
 
     def extract(self, content: Any) -> dict[str, Any] | None:
         """Extract display data from display_inline content.
