@@ -42,7 +42,10 @@ class Task(TypedDict, total=False):
     result: Optional[str]      # final assistant text
     artifacts: Optional[list[Any]]
     error: Optional[str]
-    interrupt: Optional[dict[str, Any]]  # serialized InterruptEvent when review_needed
+    # Serialized InterruptEvent when review_needed. Paused on several approvals at once
+    # (parallel branches), it is the last one plus an ``interrupts`` list of all of
+    # them, each with its ``interrupt_id`` (gh #278).
+    interrupt: Optional[dict[str, Any]]
 
 
 @runtime_checkable

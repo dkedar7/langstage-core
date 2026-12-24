@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.0.79] - 2026-12-24
+
+### Fixed
+- **Parallel approvals can be answered (gh #278).** When two parallel branches each
+  paused for an approval, the `interrupt` frames carried no id, so every documented
+  answer failed with LangGraph's "you must specify the interrupt id", and a
+  `TaskRunner` task showed only the last approval and looped between `failed` and
+  `review_needed`. Each `interrupt` frame (both wires) now carries `interrupt_id`, and
+  `resume={interrupt_id: answer, ...}` answers them, each checked against its own
+  request and sent on `RunAgentInput.resume[]` as LangGraph's own per-id resume map.
+  An un-keyed answer is refused up front with an `InvalidDecisionError` naming the
+  pending ids, so nothing reaches the graph. `TurnResult.interrupts`,
+  `Session.interrupts` and `task["interrupt"]["interrupts"]` list every pending approval, and
+  `TaskRunner.resume` / `SessionAdapter.submit_decisions` take decisions keyed by id.
+- **A message sent while an approval is pending is flagged (gh #276).** The thread
+  stays paused and the message is not added to it, as before, but the re-sent
+  `interrupt` frames and the terminal `complete` now carry `message_dropped: true`
+  (`TurnResult.message_dropped`), so a caller can tell "your message was not sent"
+  from "the agent took it and paused again". Additive: surfaces that answer the
+  approval and then re-send the message (langstage-cli) work unchanged.
+- **Extractors see a tool's artifact, and display content matches by shape
+  (langstage#260).** A `response_format="content_and_artifact"` tool keeps its data in
+  the artifact, off the model's context, but extractors were given only the text
+  content, so `DisplayInlineExtractor` never fired for the web stage's bundled
+  `display_inline` tool. When the content has nothing to extract, a structured
+  extractor now gets the artifact. And an extractor with `match_by_shape = True`
+  (`DisplayInlineExtractor` is one) is offered every tool that has no extractor of its
+  own, before the `"*"` fallback, so a tool of any name that returns the
+  `display_type` / `data` shape gets its card.
+
 ## [1.0.78] - 2026-12-22
 
 ### Fixed

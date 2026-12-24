@@ -46,6 +46,10 @@ class Session:
         # the turn — everything a consumer needs to render a review gate and
         # build resume decisions. ``None`` otherwise.
         self.interrupt: dict[str, Any] | None = None
+        # Every interrupt frame the turn paused on, in order (``interrupt`` is the
+        # last). Several when parallel branches each wait for an approval; each frame
+        # carries the ``interrupt_id`` to answer it by (gh #278).
+        self.interrupts: list[dict[str, Any]] = []
         # When ``outcome in {"error"}``, a human-readable error string.
         self.error: str | None = None
 
@@ -192,13 +196,18 @@ class SessionAdapter:
     def submit_decisions(
         self,
         session_id: str | None,
-        decisions: list[dict[str, Any]],
+        decisions: list[dict[str, Any]] | dict[str, Any],
     ) -> Session:
-        """Resume a session from an interrupt with HITL decisions."""
+        """Resume a session from an interrupt with HITL decisions.
+
+        ``decisions`` is a decision list (``[{"type": "approve"}]``) for the one pending
+        approval, or, when several are pending (parallel branches, gh #278), a map from
+        each interrupt frame's ``interrupt_id`` to its decision list.
+        """
         session = self.get_or_create(session_id)
         session.cancel_current()
         session.current_task = asyncio.create_task(
-            self._produce(session, resume={"decisions": decisions})
+            self._produce(session, resume=decisions_resume(decisions))
         )
         return session
 
@@ -279,8 +288,10 @@ class SessionAdapter:
 
         session.outcome = None
         session.interrupt = None
+        session.interrupts = []
         session.error = None
         pending_interrupt: dict[str, Any] | None = None
+        pending_interrupts: list[dict[str, Any]] = []
         try:
             # build_agent()/clone() run INSIDE the try: a graph build_agent can't wrap,
             # a version-incompatible ag-ui-langgraph, or the documented bare install
@@ -316,6 +327,7 @@ class SessionAdapter:
                 # a transport concern, not part of the frame-driven rule.)
                 if kind == "interrupt":
                     pending_interrupt = data
+                    pending_interrupts.append(data)
                 elif kind == "error":
                     session.outcome = _terminal_outcome(saw_interrupt=False, saw_error=True)
                     session.error = data.get("error")
@@ -326,6 +338,7 @@ class SessionAdapter:
                     )
                     if session.outcome == "interrupted":
                         session.interrupt = pending_interrupt
+                        session.interrupts = pending_interrupts
                     return
         except asyncio.CancelledError:
             session.outcome = "cancelled"
@@ -379,6 +392,20 @@ class SessionAdapter:
                 yield _sse_frame(event)
         finally:
             session.sse_connected = False
+
+
+def decisions_resume(decisions: Any) -> dict[str, Any]:
+    """The ``resume=`` payload for a decision list, or for decision lists keyed by
+    interrupt id (gh #278): ``{"decisions": [...]}``, or
+    ``{interrupt_id: {"decisions": [...]}, ...}``. A value already wrapped as
+    ``{"decisions": [...]}`` is kept as it is.
+    """
+    def wrap(d: Any) -> Any:
+        return d if isinstance(d, dict) and isinstance(d.get("decisions"), list) else {"decisions": d}
+
+    if isinstance(decisions, dict) and not isinstance(decisions.get("decisions"), list):
+        return {iid: wrap(d) for iid, d in decisions.items()}
+    return wrap(decisions)
 
 
 def _sse_frame(event: dict[str, Any]) -> str:

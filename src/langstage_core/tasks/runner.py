@@ -160,7 +160,9 @@ class TaskRunner:
             self._adapter.cancel(task["thread_id"])
         return True
 
-    async def resume(self, task_id: str, decisions: list[dict[str, Any]]) -> bool:
+    async def resume(
+        self, task_id: str, decisions: list[dict[str, Any]] | dict[str, Any]
+    ) -> bool:
         """Resume a ``review_needed`` task with HITL decisions (non-blocking).
 
         Flips the task back to ``ongoing`` and runs the resume in the
@@ -180,18 +182,48 @@ class TaskRunner:
 
         An accepted answer is appended to the task's event log as
         ``{"type": "resume", "decisions": [...]}`` before the run's own frames (gh #233).
+
+        A task paused on several approvals at once (parallel branches) lists them all in
+        ``task["interrupt"]["interrupts"]``, each with its ``interrupt_id``. Answer them with a map
+        from id to decision list, ``{interrupt_id: [{"type": "approve"}], ...}``; a
+        plain list is refused with :class:`~langstage_core.resume.InvalidDecisionError`
+        naming the ids, and the task stays in ``review_needed`` (gh #278).
         """
-        if isinstance(decisions, dict) and isinstance(decisions.get("decisions"), list):
-            decisions = decisions["decisions"]
-        if not isinstance(decisions, list):
+        unwrap = lambda d: d["decisions"] if isinstance(d, dict) and isinstance(d.get("decisions"), list) else d  # noqa: E731
+        keyed = isinstance(decisions, dict) and not isinstance(decisions.get("decisions"), list)
+        decisions = {iid: unwrap(d) for iid, d in decisions.items()} if keyed else unwrap(decisions)
+        lists = decisions.values() if keyed else [decisions]
+        if not lists or not all(isinstance(d, list) for d in lists):
             raise TypeError(
-                "decisions must be a list of decision dicts, e.g. [{'type': 'approve'}]; "
+                "decisions must be a list of decision dicts, e.g. [{'type': 'approve'}], "
+                "or a map from interrupt id to such a list; "
                 f"got {type(decisions).__name__}"
             )
         task = await self._store.get(task_id)
         if task is None or task.get("state") != REVIEW_NEEDED:
             return False
-        problems = decision_problems({"decisions": decisions}, task.get("interrupt"))
+        pending = _pending_approvals(task.get("interrupt"))
+        by_id = {i.get("interrupt_id"): i for i in pending if isinstance(i, dict)}
+        if keyed:
+            unknown = [iid for iid in decisions if iid not in by_id]
+            if unknown:
+                raise InvalidDecisionError(
+                    f"no pending approval with id {', '.join(map(repr, unknown))} "
+                    f"(pending: {', '.join(map(repr, by_id))}). Nothing was sent."
+                )
+            problems = [
+                (f"{iid}: {p}" if len(pending) > 1 else p)
+                for iid, d in decisions.items()
+                for p in decision_problems({"decisions": d}, by_id[iid])
+            ]
+        elif len(pending) > 1:
+            raise InvalidDecisionError(
+                f"this task is waiting on {len(pending)} approvals "
+                f"({', '.join(map(repr, by_id))}); answer each one by its interrupt id: "
+                "{interrupt_id: [decisions], ...}. Nothing was sent."
+            )
+        else:
+            problems = decision_problems({"decisions": decisions}, task.get("interrupt"))
         if problems:
             raise InvalidDecisionError(
                 "; ".join(problems) + ". Nothing was sent; answer the approval again."
@@ -326,7 +358,7 @@ class TaskRunner:
             return False
 
     async def _resume_run(
-        self, task: Task, decisions: list[dict[str, Any]]
+        self, task: Task, decisions: list[dict[str, Any]] | dict[str, Any]
     ) -> None:
         task_id = task["task_id"]
         token = current_task_id.set(task_id)
@@ -409,10 +441,25 @@ class TaskRunner:
         if state == DONE:
             fields["result"] = result_text
         elif state == REVIEW_NEEDED:
-            fields["interrupt"] = getattr(session, "interrupt", None)
+            interrupt = getattr(session, "interrupt", None)
+            pending = list(getattr(session, "interrupts", None) or [])
+            if isinstance(interrupt, dict) and len(pending) > 1:
+                # Several approvals at once (parallel branches): keep them all, inside
+                # the existing field so every TaskStore can save it (gh #278).
+                interrupt = {**interrupt, "interrupts": pending}
+            fields["interrupt"] = interrupt
         elif state == FAILED:
             fields["error"] = getattr(session, "error", None) or "Task run failed."
         await self._store.update(task_id, **fields)
+
+
+def _pending_approvals(interrupt: Any) -> list[dict[str, Any]]:
+    """Every approval a ``review_needed`` task waits on: the ``interrupts`` list a
+    task paused on several keeps inside ``task["interrupt"]`` (gh #278), else the one."""
+    if not isinstance(interrupt, dict):
+        return []
+    many = interrupt.get("interrupts")
+    return [i for i in many if isinstance(i, dict)] if isinstance(many, list) and many else [interrupt]
 
 
 # ── process-global singleton (so agent tools can reach the runner) ──

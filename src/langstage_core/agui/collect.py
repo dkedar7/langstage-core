@@ -85,6 +85,13 @@ class TurnResult:
             streaming wires do.
         frames: Total frames seen (an ``int`` count — NOT the list of frame dicts) —
             handy for smoke checks.
+        interrupts: Every interrupt payload the turn paused on, in order, when
+            ``outcome == "interrupted"`` — several when parallel branches each wait for
+            an approval; answer each by its ``interrupt_id`` (gh #278). ``interrupt`` is
+            the last of them.
+        message_dropped: True when the turn's message was NOT added to the thread
+            because it was sent while an approval was pending (the pending interrupt
+            is raised again instead). Answer the approval, then send it again (gh #276).
     """
 
     text: str
@@ -96,6 +103,8 @@ class TurnResult:
     error: str | None = None
     traceback: str | None = None
     frames: int = 0
+    interrupts: list[dict] = field(default_factory=list)
+    message_dropped: bool = False
 
 
 async def collect_event_frames(
@@ -130,6 +139,8 @@ async def collect_event_frames(
     error: str | None = None
     tb: str | None = None
     frames = 0
+    interrupts: list[dict] = []
+    dropped = False
 
     async for frame in iter_event_frames(
         agent,
@@ -166,6 +177,9 @@ async def collect_event_frames(
             # collectors for the same turn (gh #154). `Session.interrupt` is a
             # separate, documented contract and keeps the full frame.
             interrupt = {k: v for k, v in frame.items() if k != "type"}
+            interrupts.append(interrupt)
+        elif kind == "complete":
+            dropped = bool(frame.get("message_dropped"))
         elif kind == "error":
             error = frame.get("error")
             tb = frame.get("traceback")  # present under LANGSTAGE_DEBUG (gh #132)
@@ -183,6 +197,8 @@ async def collect_event_frames(
         error=error,
         traceback=tb if outcome == "error" else None,
         frames=frames,
+        interrupts=interrupts if outcome == "interrupted" else [],
+        message_dropped=dropped,
     )
 
 
@@ -216,6 +232,8 @@ async def collect_chunk_frames(
     error: str | None = None
     tb: str | None = None
     frames = 0
+    interrupts: list[dict] = []
+    dropped = False
 
     async for chunk in iter_chunk_frames(
         agent,
@@ -249,6 +267,9 @@ async def collect_chunk_frames(
                 )
         elif status == "interrupt":
             interrupt = chunk.get("interrupt", chunk)
+            interrupts.append(interrupt)
+        elif status == "complete":
+            dropped = bool(chunk.get("message_dropped"))
         elif status == "error":
             error = chunk.get("error")
             tb = chunk.get("traceback")  # present under LANGSTAGE_DEBUG (gh #132)
@@ -264,6 +285,8 @@ async def collect_chunk_frames(
         error=error,
         traceback=tb if outcome == "error" else None,
         frames=frames,
+        interrupts=interrupts if outcome == "interrupted" else [],
+        message_dropped=dropped,
     )
 
 

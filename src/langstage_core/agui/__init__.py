@@ -237,6 +237,30 @@ def _agent_class(base: Any) -> Any:
                         del out["context"]
                 return out
 
+            def _build_command_from_agui_resume(self, entries, *, open_interrupts=None):
+                # Several pending interrupts (parallel branches, gh #278): answer them
+                # with LangGraph's own ``Command(resume={interrupt_id: payload})``. The
+                # adapter's default multi-entry form is a sentinel map that a plain
+                # ``interrupt()`` can't read, so LangGraph refused every answer.
+                open_ids = {getattr(i, "id", None) for i in open_interrupts or ()} - {None}
+                if (
+                    entries
+                    and (len(entries) > 1 or len(open_ids) > 1)
+                    and all(
+                        getattr(e, "status", None) == "resolved"
+                        and getattr(e, "interrupt_id", None) in open_ids
+                        for e in entries
+                    )
+                ):
+                    from langgraph.types import Command
+
+                    return Command(resume={e.interrupt_id: e.payload for e in entries})
+                return super()._build_command_from_agui_resume(
+                    entries, open_interrupts=open_interrupts
+                )
+
+            _langstage_resume_map = True
+
         LangStageGraphAgent.__qualname__ = LangStageGraphAgent.__name__
         cls = _AGENT_CLASSES[base] = LangStageGraphAgent
     return cls
@@ -1683,6 +1707,15 @@ class _ToolTracker:
         self._duration_ms: dict = {}
         self._errored_ids: set = set()
         self._errored_names: dict = {}
+        self._artifacts: dict = {}
+
+    def artifact(self, tool_call_id):
+        """The tool's ``artifact`` (``response_format="content_and_artifact"``), if any.
+
+        Kept off the model's context by design, so the AG-UI result event never carries
+        it; extractors get it when the text content has nothing to extract (gh langstage#260).
+        """
+        return self._artifacts.get(tool_call_id)
 
     def on_raw(self, raw) -> None:
         import time
@@ -1704,6 +1737,10 @@ class _ToolTracker:
             tcid = (output.get("tool_call_id") if isinstance(output, dict)
                     else getattr(output, "tool_call_id", None))
         started = self._started.pop(run_id, None) if run_id is not None else None
+        artifact = (output.get("artifact") if isinstance(output, dict)
+                    else getattr(output, "artifact", None))
+        if tcid is not None and artifact is not None:
+            self._artifacts[tcid] = artifact
         if tcid is not None and started is not None:
             self._duration_ms[tcid] = max(0, round((time.monotonic() - started) * 1000))
         status = (output.get("status") if isinstance(output, dict)
@@ -1726,6 +1763,34 @@ class _ToolTracker:
             self._errored_names[name] -= 1
             is_error = True
         return is_error, self._duration_ms.pop(tool_call_id, None)
+
+
+def _run_extractor(name, raw, capped, artifact, by_tool, default_extractor, shape_extractors):
+    """``(extractor, data)`` for one successful tool result, else ``(None, None)``.
+
+    The extractor registered for the tool's name wins. A tool without one is offered
+    to the extractors that match by shape (``match_by_shape = True``, e.g.
+    :class:`~langstage_core.extractors.builtins.DisplayInlineExtractor`), so a tool of
+    any name that returns that shape gets its card, then to the ``"*"`` fallback.
+
+    A structured extractor parses the full ``raw`` content; a display-passthrough one
+    (``caps_content=True``, e.g. GenericToolExtractor) echoes content, so it gets the
+    already-truncated ``capped`` result (gh #106). When the content has nothing to
+    extract, a structured extractor gets the tool's ``artifact`` too: a
+    ``content_and_artifact`` tool keeps its data there (gh langstage#260).
+    """
+    named = by_tool.get(name)
+    candidates = [named] if named is not None else [*shape_extractors, default_extractor]
+    for extractor in candidates:
+        if extractor is None:
+            continue
+        passthrough = getattr(extractor, "caps_content", False)
+        data = extractor.extract(capped if passthrough else raw)
+        if data is None and artifact is not None and not passthrough:
+            data = extractor.extract(artifact)
+        if data is not None:
+            return extractor, data
+    return None, None
 
 
 def _normalize_extractors(extractors) -> tuple:
@@ -1840,6 +1905,24 @@ def _supports_agui_resume(agent) -> bool:
     )
 
 
+def _keyed_answers(resume, pending) -> dict | None:
+    """``resume`` when it is a map keyed by pending interrupt ids, else ``None`` (gh #278).
+
+    With several approvals pending (parallel branches), each is answered by its id:
+    ``resume={interrupt_id: answer, ...}``, the ids being the ``interrupt_id`` of the
+    ``interrupt`` frames. A partial map answers only those; the rest stay pending.
+    """
+    ids = {getattr(p, "id", None) for p in pending} - {None}
+    if (
+        isinstance(resume, dict)
+        and resume
+        and ids
+        and all(isinstance(k, str) and k in ids for k in resume)
+    ):
+        return resume
+    return None
+
+
 async def _check_resume(agent, thread_id, resume, *, validate: bool = True) -> list:
     """Check a resume against the thread's pending approval, then unstick the thread.
 
@@ -1847,7 +1930,9 @@ async def _check_resume(agent, thread_id, resume, *, validate: bool = True) -> l
 
     - **Validation:** when exactly one interrupt is pending and it is a
       HumanInTheLoopMiddleware request, ``resume`` must be an answer the middleware
-      accepts (:func:`~langstage_core.resume.decision_problems`). Otherwise
+      accepts (:func:`~langstage_core.resume.decision_problems`). With several pending
+      (parallel branches), ``resume`` must be keyed by interrupt id and each answer is
+      checked against its own request; an un-keyed answer is refused (gh #278). Otherwise
       :class:`~langstage_core.resume.InvalidDecisionError` is raised and nothing is
       sent or saved. A refused answer that reached the graph used to stay on the
       thread and be replayed on every later resume, so the approval could never be
@@ -1889,10 +1974,30 @@ async def _check_resume(agent, thread_id, resume, *, validate: bool = True) -> l
             "(it may already have been answered, or the server restarted). "
             "Send a new message instead."
         )
-    if validate and len(pending) == 1:
+    if validate:
         from ..resume import InvalidDecisionError, decision_problems
 
-        problems = decision_problems(resume, getattr(pending[0], "value", None))
+        keyed = _keyed_answers(resume, pending)
+        if keyed is not None:
+            # Each answer is checked against its own approval (gh #278).
+            values = {getattr(p, "id", None): getattr(p, "value", None) for p in pending}
+            problems = [
+                f"{iid}: {problem}" if len(pending) > 1 else problem
+                for iid, answer in keyed.items()
+                for problem in decision_problems(answer, values.get(iid))
+            ]
+        elif len(pending) == 1:
+            problems = decision_problems(resume, getattr(pending[0], "value", None))
+        else:
+            # LangGraph can't tell which approval an un-keyed answer is for; it raised
+            # "you must specify the interrupt id" and a TaskRunner task went to
+            # `failed` (gh #278). Refuse it up front and name the ids to answer.
+            ids = ", ".join(repr(getattr(p, "id", None)) for p in pending)
+            raise InvalidDecisionError(
+                f"thread {thread_id!r} is waiting on {len(pending)} approvals ({ids}); "
+                "answer each one by its interrupt id: resume={interrupt_id: answer, ...}. "
+                "Nothing was sent."
+            )
         if problems:
             raise InvalidDecisionError(
                 "; ".join(problems) + ". Nothing was sent; answer the approval again."
@@ -1963,6 +2068,9 @@ async def _resume_input_fields(agent, thread_id, resume) -> dict:
     # earlier resume left on the thread (gh #227). ``pending`` is read before clearing,
     # so the resume below still rides resume[] keyed by that interrupt.
     pending = await _check_resume(agent, thread_id, resume)
+    keyed = _keyed_answers(resume, pending)
+    if keyed is not None:
+        return _keyed_resume_fields(agent, keyed, pending)
     if isinstance(resume, dict) and isinstance(resume.get("decisions"), list):
         # One decision vocabulary (vscode #114 / #117, see langstage_core.resume): when
         # the thread is paused on a HumanInTheLoopMiddleware request (an
@@ -2005,6 +2113,49 @@ async def _resume_input_fields(agent, thread_id, resume) -> dict:
     return {"forwarded_props": {"command": {"resume": resume}}}
 
 
+def _keyed_resume_fields(agent, keyed: dict, pending) -> dict:
+    """``RunAgentInput`` kwargs for answers keyed by interrupt id (gh #278).
+
+    Each answer gets the same treatment a single one does (legacy aliases rewritten
+    for a HumanInTheLoopMiddleware request, a JSON string decoded). It rides one
+    ``ResumeEntry`` per id, which :func:`build_agent`'s agent turns into LangGraph's
+    ``Command(resume={interrupt_id: payload})``; any other agent gets that map on the
+    legacy wire, which LangGraph reads the same way.
+    """
+    import json
+
+    from ..resume import canonicalize_resume, is_hitl_request_value
+
+    values = {getattr(p, "id", None): getattr(p, "value", None) for p in pending}
+    answers = {}
+    for iid, answer in keyed.items():
+        if (
+            isinstance(answer, dict)
+            and isinstance(answer.get("decisions"), list)
+            and is_hitl_request_value(values.get(iid))
+        ):
+            answer = canonicalize_resume(answer)
+        if isinstance(answer, str):
+            try:
+                answer = json.loads(answer)
+            except json.JSONDecodeError:
+                pass  # a plain-text answer stays a string
+        answers[iid] = answer
+    if _supports_agui_resume(agent) and (
+        len(answers) == 1 and len(values) == 1 or getattr(agent, "_langstage_resume_map", False)
+    ):
+        from ag_ui.core.types import ResumeEntry
+
+        return {
+            "forwarded_props": {},
+            "resume": [
+                ResumeEntry(interrupt_id=iid, status="resolved", payload=answer)
+                for iid, answer in answers.items()
+            ],
+        }
+    return {"forwarded_props": {"command": {"resume": answers}}}
+
+
 def _interrupt_raw_value(ev, pending_by_id):
     """The ORIGINAL (un-sanitized) value of the interrupt an ``on_interrupt`` event
     reports, looked up by id in the thread's pending interrupts; ``None`` if unknown.
@@ -2027,7 +2178,7 @@ def _interrupt_raw_value(ev, pending_by_id):
 
 
 async def _decode_interrupt(ev, agent, thread_id, cache: dict):
-    """``(action_requests, review_configs, allowed_decisions, hitl)`` for an
+    """``(action_requests, review_configs, allowed_decisions, hitl, interrupt_id)`` for an
     ``on_interrupt`` event — the one decoder both ``iter_*`` wires share.
 
     ``hitl`` is True only when the source value is a HumanInTheLoopMiddleware request
@@ -2062,13 +2213,31 @@ async def _decode_interrupt(ev, agent, thread_id, cache: dict):
             for i in await _pending_interrupts(agent, thread_id)
         }
     raw_value = _interrupt_raw_value(ev, cache["pending"])
+    raw = getattr(ev, "raw_event", None)
+    interrupt_id = raw.get("id") if isinstance(raw, dict) else getattr(raw, "id", None)
+    if interrupt_id is None and len(cache["pending"]) == 1:
+        interrupt_id = next(iter(cache["pending"]))
     if raw_value is not None:
         decisions = _normalize_interrupt(raw_value)[2]
     from ..resume import is_hitl_request_value
 
     source = raw_value if raw_value is not None else payload
     hitl = is_hitl_request_value(source)
-    return action_requests, review_configs, decisions, hitl
+    return action_requests, review_configs, decisions, hitl, interrupt_id
+
+
+async def _dropped_marker(agent, thread_id, message, resume, continue_run) -> dict:
+    """``{"message_dropped": True}`` when this turn's message won't reach the thread.
+
+    A plain message sent while the thread is paused on an approval is not added to
+    the thread: the adapter raises the pending interrupt again instead (gh #276). The
+    ``interrupt`` frames and the terminal ``complete`` carry this marker so a caller
+    can tell "your message was not sent; answer the approval first" from "the agent
+    took your message and paused again". Empty otherwise, so frames are unchanged.
+    """
+    if resume is not None or continue_run or not (message or "").strip():
+        return {}
+    return {"message_dropped": True} if await _pending_interrupts(agent, thread_id) else {}
 
 
 def _terminal_outcome(*, saw_interrupt: bool, saw_error: bool) -> str:
@@ -2201,6 +2370,9 @@ async def iter_event_frames(
     default_extractor = next(
         (e for e in extractors if getattr(e, "tool_name", None) == "*"), None
     )
+    # Offered a tool with no extractor of its own, before the "*" fallback (langstage#260).
+    shape_extractors = [e for e in extractors if getattr(e, "match_by_shape", False)
+                        and getattr(e, "tool_name", None) != "*"]
     resume = _unwrap_resume(resume)  # accept create_resume_input()'s Command too (gh #82)
     interrupt_cache: dict = {}  # pending interrupts, read once per run (vscode #114)
     name_cache: dict = {}  # names of calls started in an earlier turn (gh #215)
@@ -2228,6 +2400,7 @@ async def iter_event_frames(
     tools = _ToolTracker()
     # An `interrupt` frame went out: the terminal `complete` then says so (gh #152).
     saw_interrupt = False
+    dropped: dict = {}
 
     try:
         # Accept a bare compiled graph, not just a prebuilt LangGraphAgent (gh #117):
@@ -2264,6 +2437,7 @@ async def iter_event_frames(
             context=[],
             **await _resume_input_fields(agent, thread_id, resume),
         )
+        dropped = await _dropped_marker(agent, thread_id, message, resume, continue_run)
         # _TurnStream surfaces finished (non-token-streamed) messages as real AG-UI
         # events at the step that produced them — in message order, before a later
         # node can error — shared with iter_chunk_frames and the served endpoint
@@ -2343,27 +2517,21 @@ async def iter_event_frames(
                 # No extraction for a FAILED tool: the extractor would build a
                 # success-shaped card out of the framework's error string, contradicting
                 # the tool_end that just said status="error" (gh #177).
-                extractor = None if is_error else by_tool.get(name, default_extractor)
-                if extractor is not None:
-                    # A structured extractor parses raw content, so it must see the
-                    # full result. A display-passthrough one (GenericToolExtractor,
-                    # caps_content=True) echoes content verbatim, so feed it the
-                    # already-truncated `result` — otherwise its extraction frame
-                    # carries the full blob next to the capped tool_end (gh #106).
-                    ex_content = result if getattr(extractor, "caps_content", False) else getattr(ev, "content", "")
-                    data = extractor.extract(ex_content)
-                    if data is not None:
-                        yield {
-                            "type": "extraction",
-                            "tool_name": name,
-                            "extracted_type": extractor.extracted_type,
-                            "data": data,
-                        }
+                extractor, data = (None, None) if is_error else _run_extractor(
+                    name, getattr(ev, "content", ""), result, tools.artifact(ev.tool_call_id),
+                    by_tool, default_extractor, shape_extractors)
+                if data is not None:
+                    yield {
+                        "type": "extraction",
+                        "tool_name": name,
+                        "extracted_type": extractor.extracted_type,
+                        "data": data,
+                    }
             elif t == "CustomEvent" and getattr(ev, "name", None) == "on_interrupt":
                 # Shared decoder: a string payload stays a single action request
                 # (cli #95), the HumanInterrupt list is unwrapped (vscode #40), and
                 # allowed_decisions honors the interrupt's own config (vscode #114).
-                action_requests, review_configs, decisions, hitl = await _decode_interrupt(
+                action_requests, review_configs, decisions, hitl, interrupt_id = await _decode_interrupt(
                     ev, agent, thread_id, interrupt_cache
                 )
                 saw_interrupt = True
@@ -2373,6 +2541,9 @@ async def iter_event_frames(
                     "review_configs": review_configs,
                     "allowed_decisions": decisions,
                     "hitl": hitl,
+                    # Answer this approval by id when several are pending (gh #278).
+                    "interrupt_id": interrupt_id,
+                    **dropped,
                 }
             elif t == "MessagesSnapshotEvent":
                 # The final snapshot carries every message the turn produced. Emit the
@@ -2422,13 +2593,12 @@ async def iter_event_frames(
                                "result": result, "status": "error" if is_error else "success",
                                "error_message": result if is_error else None,
                                "duration_ms": duration_ms}
-                        extractor = None if is_error else by_tool.get(item["name"], default_extractor)
-                        if extractor is not None:
-                            ex = result if getattr(extractor, "caps_content", False) else str(item["raw"])
-                            data = extractor.extract(ex)
-                            if data is not None:
-                                yield {"type": "extraction", "tool_name": item["name"],
-                                       "extracted_type": extractor.extracted_type, "data": data}
+                        extractor, data = (None, None) if is_error else _run_extractor(
+                            item["name"], str(item["raw"]), result, tools.artifact(item["id"]),
+                            by_tool, default_extractor, shape_extractors)
+                        if data is not None:
+                            yield {"type": "extraction", "tool_name": item["name"],
+                                   "extracted_type": extractor.extracted_type, "data": data}
             elif t == "RunErrorEvent":
                 yield {"type": "error", "error": _hinted(getattr(ev, "message", "unknown error"))}
                 return
@@ -2444,7 +2614,9 @@ async def iter_event_frames(
     # from a normal finish without replaying the stream: "interrupted" when an
     # `interrupt` frame went out, else "complete". Additive — `type` is unchanged, and an
     # error turn still ends with its `error` frame and no `complete` (gh #152).
-    yield {"type": "complete", "outcome": _terminal_outcome(saw_interrupt=saw_interrupt, saw_error=False)}
+    yield {"type": "complete",
+           "outcome": _terminal_outcome(saw_interrupt=saw_interrupt, saw_error=False),
+           **dropped}
 
 
 async def iter_chunk_frames(
@@ -2511,6 +2683,9 @@ async def iter_chunk_frames(
     default_extractor = next(
         (e for e in extractors if getattr(e, "tool_name", None) == "*"), None
     )
+    # Offered a tool with no extractor of its own, before the "*" fallback (langstage#260).
+    shape_extractors = [e for e in extractors if getattr(e, "match_by_shape", False)
+                        and getattr(e, "tool_name", None) != "*"]
     resume = _unwrap_resume(resume)  # accept create_resume_input()'s Command too (gh #82)
     interrupt_cache: dict = {}  # pending interrupts, read once per run (vscode #114)
     name_cache: dict = {}  # names of calls started in an earlier turn (gh #215)
@@ -2537,6 +2712,7 @@ async def iter_chunk_frames(
     # CLI/Jupyter wire (gh #168).
     tools = _ToolTracker()
     saw_interrupt = False  # the terminal `complete` names the outcome (gh #152)
+    dropped: dict = {}  # gh #276
 
     try:
         # Auto-wrap a bare compiled graph, exactly as iter_event_frames does (gh #117):
@@ -2555,6 +2731,7 @@ async def iter_chunk_frames(
             context=[],
             **await _resume_input_fields(agent, thread_id, resume),  # gh #144
         )
+        dropped = await _dropped_marker(agent, thread_id, message, resume, False)
         # Finished messages surface at the step that produced them (see _TurnStream;
         # gh #140, langstage-cli #119, langstage-vscode #105/#108).
         stream = _TurnStream(agent, run_input)
@@ -2623,25 +2800,24 @@ async def iter_chunk_frames(
                 # return, emit an `extraction` chunk — parity with iter_event_frames'
                 # `extraction` frame so the CLI/Jupyter surfaces can render the same
                 # skill/memory/todo callouts (gh #92). Never for a failed tool (gh #177).
-                extractor = None if is_error else by_tool.get(name, default_extractor)
-                if extractor is not None:
-                    ex_content = result if getattr(extractor, "caps_content", False) else getattr(ev, "content", "")
-                    data = extractor.extract(ex_content)
-                    if data is not None:
-                        yield {
-                            "status": "streaming",
-                            "extraction": {
-                                "tool_name": name,
-                                "extracted_type": extractor.extracted_type,
-                                "data": data,
-                            },
-                        }
+                extractor, data = (None, None) if is_error else _run_extractor(
+                    name, getattr(ev, "content", ""), result, tools.artifact(ev.tool_call_id),
+                    by_tool, default_extractor, shape_extractors)
+                if data is not None:
+                    yield {
+                        "status": "streaming",
+                        "extraction": {
+                            "tool_name": name,
+                            "extracted_type": extractor.extracted_type,
+                            "data": data,
+                        },
+                    }
             elif t == "CustomEvent" and getattr(ev, "name", None) == "on_interrupt":
                 # Normalize to a dict with action_requests so a chunk-wire consumer
                 # (cli: interrupt_data.get("action_requests")) doesn't crash on the
                 # standard HumanInterrupt *list* shape and gets a populated request (#40);
                 # same shared decoder as the event wire (cli #95, vscode #114).
-                action_requests, review_configs, decisions, hitl = await _decode_interrupt(
+                action_requests, review_configs, decisions, hitl, interrupt_id = await _decode_interrupt(
                     ev, agent, thread_id, interrupt_cache
                 )
                 saw_interrupt = True
@@ -2652,6 +2828,8 @@ async def iter_chunk_frames(
                         "review_configs": review_configs,
                         "allowed_decisions": decisions,
                         "hitl": hitl,
+                        "interrupt_id": interrupt_id,  # gh #278
+                        **dropped,
                     },
                 }
             elif t == "MessagesSnapshotEvent":
@@ -2697,15 +2875,14 @@ async def iter_chunk_frames(
                                "name": item["name"],
                                "tool_status": "error" if is_error else "success",
                                "duration_ms": duration_ms}
-                        extractor = None if is_error else by_tool.get(item["name"], default_extractor)
-                        if extractor is not None:
-                            ex = result if getattr(extractor, "caps_content", False) else item["raw"]
-                            data = extractor.extract(ex)
-                            if data is not None:
-                                yield {"status": "streaming",
-                                       "extraction": {"tool_name": item["name"],
-                                                      "extracted_type": extractor.extracted_type,
-                                                      "data": data}}
+                        extractor, data = (None, None) if is_error else _run_extractor(
+                            item["name"], item["raw"], result, tools.artifact(item["id"]),
+                            by_tool, default_extractor, shape_extractors)
+                        if data is not None:
+                            yield {"status": "streaming",
+                                   "extraction": {"tool_name": item["name"],
+                                                  "extracted_type": extractor.extracted_type,
+                                                  "data": data}}
             elif t == "RunErrorEvent":
                 yield {"status": "error", "error": _hinted(getattr(ev, "message", "unknown error"))}
                 # Terminal, exactly like the event wire and the exception path below:
@@ -2722,7 +2899,8 @@ async def iter_chunk_frames(
     # Names the outcome ("interrupted" after an `interrupt` chunk, else "complete"),
     # mirroring the event wire's terminal frame (gh #152). Additive.
     yield {"status": "complete",
-           "outcome": _terminal_outcome(saw_interrupt=saw_interrupt, saw_error=False)}
+           "outcome": _terminal_outcome(saw_interrupt=saw_interrupt, saw_error=False),
+           **dropped}
 
 
 # Imported at the bottom so verify.py / collect.py can reference build_agent /
