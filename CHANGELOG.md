@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.0.80] - 2026-12-27
+
+### Fixed
+- **One turn at a time per thread (gh #281).** A second Approve that arrived while the
+  first was still running found the approval still pending in the checkpoint, so the
+  approved step ran twice (two payments) and both turns reported `complete`. An answer
+  that arrives while a turn is running on its thread is now refused with
+  `NothingToResumeError` and the graph doesn't run, on both wires, the collectors and the
+  served endpoint. Two messages sent together no longer lose one from the history: the
+  second waits for the first. A turn frees its thread when it ends or pauses, so an
+  answer sent on the `interrupt` frame is taken at once.
+- **`SessionAdapter.submit_decisions` leaves a running turn alone (gh #281).** It used to
+  cancel the turn carrying out the first answer and run the approved step again. It now
+  raises `NothingToResumeError`; answering again after a Stop still works.
+- Scope: one process. Several workers sharing a durable checkpointer can still overlap.
+
+### Changed
+- **`~/.deepagents/config.toml` is no longer read (gh #283).** It is the live config of
+  LangChain's Deep Agents Code (`dcode`), and LangStage told users to rename it, which
+  loses their dcode settings. If the file holds LangStage settings (an agent spec, a
+  workspace, a server host or port), one note says to copy them to
+  `~/.langstage/config.toml`. A project `deepagents.toml`, `DEEPAGENT_*` variables and
+  `DEEPAGENTS_CONFIG_HOME` still work.
+
 ## [1.0.79] - 2026-12-24
 
 ### Fixed

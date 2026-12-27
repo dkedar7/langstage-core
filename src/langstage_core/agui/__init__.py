@@ -50,6 +50,7 @@ __all__ = [
 ]
 
 from ..keyhint import describe_error, with_key_hint  # noqa: E402
+from ._turns import TurnGate  # noqa: E402
 
 
 def _hinted(message):
@@ -402,10 +403,14 @@ def add_agui_endpoint(
         run_agent = agent.clone()
 
         async def gen():
+            gate = TurnGate()
             try:
                 # Refuse a decision the pending approval would reject, before the
                 # graph sees it, and unstick a thread an earlier one left (gh #227).
                 has_resume, payload, single = _served_resume(input_data)
+                # One turn at a time per thread; an answer to an approval that is
+                # already being carried out is refused (gh #281).
+                await gate.enter(run_agent, input_data.thread_id, resuming=has_resume)
                 if has_resume:
                     await _check_resume(
                         run_agent, input_data.thread_id, payload, validate=single
@@ -416,15 +421,22 @@ def add_agui_endpoint(
                 # iter_* wires streamed it as content. The same step-level
                 # reconstruction now feeds both, so served and in-process agree (gh #140).
                 async for ev in _TurnStream(run_agent, input_data).events():
+                    if getattr(ev, "name", None) == "on_interrupt" or (
+                        type(ev).__name__ in ("RunFinishedEvent", "RunErrorEvent")
+                    ):
+                        gate.release()  # paused or over: the client may answer now
                     # run() yields SSE-encoded strings; encode objects defensively.
                     yield ev if isinstance(ev, (str, bytes)) else encoder.encode(ev)
             except Exception as exc:  # noqa: BLE001 - surfaced to the client as RUN_ERROR
+                gate.release()
                 yield encoder.encode(
                     RunErrorEvent(
                         type=EventType.RUN_ERROR,
                         message=describe_error(exc),
                     )
                 )
+            finally:
+                gate.release(abandoned=True)
 
         return StreamingResponse(gen(), media_type=media_type)
 
@@ -2401,6 +2413,7 @@ async def iter_event_frames(
     # An `interrupt` frame went out: the terminal `complete` then says so (gh #152).
     saw_interrupt = False
     dropped: dict = {}
+    gate = TurnGate()  # one turn at a time per thread (gh #281)
 
     try:
         # Accept a bare compiled graph, not just a prebuilt LangGraphAgent (gh #117):
@@ -2423,6 +2436,7 @@ async def iter_event_frames(
             # Read by LangStageGraphAgent.get_stream_kwargs: stream with no input.
             agent._langstage_continue = True
             resume = None
+        await gate.enter(agent, thread_id, resuming=resume is not None)
         # Built after the agent: the resume rides RunAgentInput.resume[] keyed by the
         # thread's pending interrupt id, read from the agent's checkpoint (gh #144).
         run_input = RunAgentInput(
@@ -2535,6 +2549,7 @@ async def iter_event_frames(
                     ev, agent, thread_id, interrupt_cache
                 )
                 saw_interrupt = True
+                gate.release()  # paused: the consumer may answer from this frame on
                 yield {
                     "type": "interrupt",
                     "action_requests": action_requests,
@@ -2600,6 +2615,7 @@ async def iter_event_frames(
                             yield {"type": "extraction", "tool_name": item["name"],
                                    "extracted_type": extractor.extracted_type, "data": data}
             elif t == "RunErrorEvent":
+                gate.release()
                 yield {"type": "error", "error": _hinted(getattr(ev, "message", "unknown error"))}
                 return
 
@@ -2607,8 +2623,13 @@ async def iter_event_frames(
         # as the documented terminal `error` frame instead of propagating out of the iterator
         # and crashing the consumer's `async for` (gh #93). Same treatment build_app.gen() and
         # SessionAdapter already apply; the bare upstream adapter lets node exceptions propagate.
+        gate.release()
         yield {"type": "error", "error": describe_error(exc), **_debug_traceback_extra()}
         return
+    else:
+        gate.release()
+    finally:
+        gate.release(abandoned=True)  # cancelled, or the consumer stopped reading early
 
     # The terminal frame names the outcome, so a paused HITL turn is distinguishable
     # from a normal finish without replaying the stream: "interrupted" when an
@@ -2713,6 +2734,7 @@ async def iter_chunk_frames(
     tools = _ToolTracker()
     saw_interrupt = False  # the terminal `complete` names the outcome (gh #152)
     dropped: dict = {}  # gh #276
+    gate = TurnGate()  # one turn at a time per thread (gh #281)
 
     try:
         # Auto-wrap a bare compiled graph, exactly as iter_event_frames does (gh #117):
@@ -2722,6 +2744,7 @@ async def iter_chunk_frames(
         # bad input becomes a clean terminal ``error`` frame via the except below.
         agent = agent if hasattr(agent, "run") else build_agent(agent)
         agent = agent.clone() if hasattr(agent, "clone") else agent  # per-run isolation (gh #165)
+        await gate.enter(agent, thread_id, resuming=resume is not None)
         run_input = RunAgentInput(
             thread_id=thread_id,
             run_id=str(uuid.uuid4()),
@@ -2821,6 +2844,7 @@ async def iter_chunk_frames(
                     ev, agent, thread_id, interrupt_cache
                 )
                 saw_interrupt = True
+                gate.release()  # paused: the consumer may answer from this frame on
                 yield {
                     "status": "interrupt",
                     "interrupt": {
@@ -2884,6 +2908,7 @@ async def iter_chunk_frames(
                                                   "extracted_type": extractor.extracted_type,
                                                   "data": data}}
             elif t == "RunErrorEvent":
+                gate.release()
                 yield {"status": "error", "error": _hinted(getattr(ev, "message", "unknown error"))}
                 # Terminal, exactly like the event wire and the exception path below:
                 # without this return a trailing `complete` followed the error (gh #161).
@@ -2893,8 +2918,13 @@ async def iter_chunk_frames(
         # as the documented terminal `error` frame instead of propagating out of the iterator
         # and crashing the consumer's `async for` (gh #93). Same treatment build_app.gen() and
         # SessionAdapter already apply; the bare upstream adapter lets node exceptions propagate.
+        gate.release()
         yield {"status": "error", "error": describe_error(exc), **_debug_traceback_extra()}
         return
+    else:
+        gate.release()
+    finally:
+        gate.release(abandoned=True)  # cancelled, or the consumer stopped reading early
 
     # Names the outcome ("interrupted" after an `interrupt` chunk, else "complete"),
     # mirroring the event wire's terminal frame (gh #152). Additive.
