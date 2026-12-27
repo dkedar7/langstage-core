@@ -12,15 +12,15 @@ names, so there's one place to look.
 
 Legacy vocabulary (the pre-LangStage names) still works everywhere as a
 deprecated fallback: ``DEEPAGENT_*`` env vars, project ``deepagents.toml``,
-global ``~/.deepagents/config.toml``, and ``DEEPAGENTS_CONFIG_HOME``. The
+and ``DEEPAGENTS_CONFIG_HOME``. The
 canonical names win when both are set; using only the legacy env names emits
 a once-per-var ``DeprecationWarning`` *and* a visible one-line stderr notice
 (silence it with ``LANGSTAGE_SUPPRESS_LEGACY_NOTICE=1``). The ``note:`` is the ONE
 visible signal per legacy name per process: the ``DeprecationWarning`` is attributed
 to langstage-core itself, so Python's default filters hide it and only ``-W`` /
-pytest / strict consumers see it (gh langstage-vscode #112). Moving the global config out of
-``~/.deepagents/`` also exits the schema collision with LangChain's dcode,
-which owns that directory now.
+pytest / strict consumers see it (gh langstage-vscode #112). The old global file,
+``~/.deepagents/config.toml``, is NOT read: it is the live config of LangChain's Deep
+Agents Code (``dcode``), which owns that directory now (gh #283).
 
 Discoverability: ``HostConfig.resolve().describe()`` (or
 ``python -m langstage_core.host``) prints each value, where it came
@@ -48,8 +48,10 @@ except ModuleNotFoundError:  # pragma: no cover - 3.10 path
 
 GLOBAL_TOML = Path.home() / ".langstage" / "config.toml"
 PROJECT_TOML = "langstage.toml"
-# Pre-rename locations, still honoured as fallbacks.
+# Pre-rename global location. Not read any more: Deep Agents Code (dcode) keeps its own
+# live config there (gh #283). Kept to tell someone whose settings are still in it.
 LEGACY_GLOBAL_TOML = Path.home() / ".deepagents" / "config.toml"
+# Pre-rename project file, still honoured as a fallback.
 LEGACY_PROJECT_TOML = "deepagents.toml"
 
 _CANONICAL_ENV_PREFIX = "LANGSTAGE"
@@ -147,7 +149,7 @@ _warned_invalid_value: set[tuple[str, str]] = set()
 
 def _warn_legacy_toml(path: Path, canonical_name: str) -> None:
     """Visible deprecation notice when a legacy-named TOML file is resolved
-    (project ``deepagents.toml`` or global ``~/.deepagents/config.toml``).
+    (a project ``deepagents.toml``).
 
     The legacy ``DEEPAGENT_*`` *env vars* already warn on use, but the legacy
     *TOML* files resolved silently — so a user who moved their env to
@@ -173,6 +175,35 @@ def _warn_legacy_toml(path: Path, canonical_name: str) -> None:
         f"note: config file {path} uses the legacy name; rename it to "
         f"{canonical_name}. (Legacy deepagents.toml support will be removed in a "
         "future release; set LANGSTAGE_SUPPRESS_LEGACY_NOTICE=1 to silence.)",
+        file=sys.stderr,
+    )
+
+
+#: Keys only a LangStage config has; dcode's file shares ``[ui]`` with ours (gh #283).
+_LANGSTAGE_ONLY_KEYS = ("agent.spec", "workspace.root", "server.host", "server.port")
+
+
+def _note_unread_legacy_global(path: Path) -> None:
+    """Say once that LangStage settings left in ``~/.deepagents/config.toml`` are not read.
+
+    Silent unless the file holds a key only LangStage uses, so a machine that just has
+    dcode sees nothing. The advice is to copy, never to move or rename: the file may be
+    dcode's live config too (gh #283).
+    """
+    key = str(path)
+    if key in _warned_legacy_toml or _env_bool(os.getenv("LANGSTAGE_SUPPRESS_LEGACY_NOTICE")):
+        return
+    try:
+        data = _tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001 - another tool's file: its problems aren't ours to report
+        return
+    if all(_get_dotted(data, k) is None for k in _LANGSTAGE_ONLY_KEYS):
+        return
+    _warned_legacy_toml.add(key)
+    print(
+        f"note: {path} is no longer read (Deep Agents Code uses that file); copy your "
+        f"LangStage settings from it to {GLOBAL_TOML}. "
+        "(Set LANGSTAGE_SUPPRESS_LEGACY_NOTICE=1 to silence.)",
         file=sys.stderr,
     )
 
@@ -277,9 +308,7 @@ def _global_toml_path() -> Path:
             _warn_legacy_env("DEEPAGENTS_CONFIG_HOME", "LANGSTAGE_CONFIG_HOME")
     if override:
         return Path(override).expanduser() / "config.toml"
-    # New home wins when present; otherwise fall back to the legacy location
-    # (which load_toml_config skips anyway if the file doesn't exist).
-    return GLOBAL_TOML if GLOBAL_TOML.is_file() else LEGACY_GLOBAL_TOML
+    return GLOBAL_TOML
 
 
 def _find_project_toml(start: Path | None = None) -> Path | None:
@@ -377,6 +406,8 @@ def _load_toml_layers(
     gpath = _global_toml_path()
     if gpath.is_file():
         candidates.append(gpath)
+    elif gpath == GLOBAL_TOML and LEGACY_GLOBAL_TOML.is_file():
+        _note_unread_legacy_global(LEGACY_GLOBAL_TOML)
     ppath = _find_project_toml(start)
     if ppath is not None:
         candidates.append(ppath)
@@ -388,9 +419,7 @@ def _load_toml_layers(
         merged = _deep_merge(merged, data)
         sources.append(path)
         per_file.append((path, data))
-        if path == LEGACY_GLOBAL_TOML:
-            _warn_legacy_toml(path, str(GLOBAL_TOML))
-        elif path.name == LEGACY_PROJECT_TOML:
+        if path.name == LEGACY_PROJECT_TOML:
             _warn_legacy_toml(path, PROJECT_TOML)
     return merged, sources, per_file, malformed
 
@@ -399,8 +428,8 @@ def load_toml_config(start: Path | None = None) -> tuple[dict, list[Path]]:
     """Load + deep-merge the global and project ``langstage.toml`` files.
 
     Global is ``~/.langstage/config.toml`` (override the dir with
-    ``LANGSTAGE_CONFIG_HOME``; legacy ``~/.deepagents/config.toml`` and
-    ``DEEPAGENTS_CONFIG_HOME`` still work as fallbacks); project is the
+    ``LANGSTAGE_CONFIG_HOME``; the legacy ``DEEPAGENTS_CONFIG_HOME`` still
+    works as a fallback); project is the
     nearest ``langstage.toml`` — or legacy ``deepagents.toml`` — at or above
     ``start``/cwd. Project wins on conflicts. Returns
     ``(merged_config, sources_used)``; ``({}, [])`` if no TOML reader is

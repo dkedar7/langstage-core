@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime
 from typing import Any, AsyncIterator
 
-from ..resume import prepare_agent_input
+from ..resume import NothingToResumeError, prepare_agent_input
 
 
 class Session:
@@ -41,6 +41,10 @@ class Session:
         # task runner) read this instead of re-inspecting the event stream to
         # tell whether a turn finished, paused on a HITL interrupt, or failed.
         self.outcome: str | None = None
+        # True once the current turn has paused on an approval (its ``interrupt`` frame
+        # is out), so an answer that arrives before the turn has fully ended is not
+        # taken for a second one (gh #281).
+        self._paused: bool = False
         # When ``outcome == "interrupted"``, the serialized InterruptEvent
         # (``{"type": "interrupt", "action_requests": [...], ...}``) that paused
         # the turn — everything a consumer needs to render a review gate and
@@ -190,6 +194,7 @@ class SessionAdapter:
         # the AG-UI producer (which builds its own RunAgentInput).
         combined = prepare_agent_input(message=content, context_parts=context_parts)
         text = combined["messages"][0]["content"]
+        session._paused = False
         session.current_task = asyncio.create_task(self._produce(session, message=text))
         return session
 
@@ -203,9 +208,25 @@ class SessionAdapter:
         ``decisions`` is a decision list (``[{"type": "approve"}]``) for the one pending
         approval, or, when several are pending (parallel branches, gh #278), a map from
         each interrupt frame's ``interrupt_id`` to its decision list.
+
+        Raises :class:`~langstage_core.resume.NothingToResumeError` while a turn is
+        running: a second Approve used to cancel the first one's turn and run the
+        approved step again (gh #281). The running turn is left alone.
         """
         session = self.get_or_create(session_id)
+        running = session.current_task
+        if (
+            running is not None
+            and not running.done()
+            and not running.cancelling()
+            and not session._paused
+        ):
+            raise NothingToResumeError(
+                f"nothing to resume: a turn is already running in session {session.id!r} "
+                "(the approval may already have been answered). This answer was not sent."
+            )
         session.cancel_current()
+        session._paused = False
         session.current_task = asyncio.create_task(
             self._produce(session, resume=decisions_resume(decisions))
         )
@@ -250,6 +271,7 @@ class SessionAdapter:
         """
         session = self.get_or_create(session_id)
         session.cancel_current()
+        session._paused = False
         session.current_task = asyncio.create_task(self._produce(session, continue_run=True))
         return session
 
@@ -318,8 +340,10 @@ class SessionAdapter:
                 extractors=self._extractors,
                 continue_run=continue_run,
             ):
-                session.push(data)
                 kind = data.get("type")
+                if kind == "interrupt" and session.current_task is asyncio.current_task():
+                    session._paused = True
+                session.push(data)
                 # The complete/interrupted/error decision is the shared
                 # _terminal_outcome rule (gh #110) — the same one collect_event_frames
                 # / collect_chunk_frames use — so this session-scoped path and the
