@@ -383,6 +383,10 @@ class TaskRunner:
             if q is not None:
                 while True:
                     event = await q.get()
+                    if event.get("type") == "progress":
+                        # Only worth showing while it is current: a task's log is
+                        # kept, and an agent can send thousands (gh #282).
+                        continue
                     await self._store.append_events(task_id, [event])
                     if event.get("type") == "content" and event.get("role", "assistant") == "assistant":
                         text.add(event.get("content", ""), node=event.get("node"),
@@ -427,6 +431,7 @@ class TaskRunner:
                 leftover.append(q.get_nowait())
             except asyncio.QueueEmpty:  # pragma: no cover
                 break
+        leftover = [e for e in leftover if e.get("type") != "progress"]
         if leftover:
             await self._store.append_events(task_id, leftover)
 

@@ -193,3 +193,21 @@ def test_the_served_endpoint_sends_them_as_custom_events():
 ])
 def test_the_line_a_surface_shows(data, text):
     assert progress_text(data) == text
+
+
+async def test_a_tasks_log_does_not_keep_them():
+    from langstage_core.adapters.session import SessionAdapter
+    from langstage_core.tasks import DONE, InMemoryTaskStore, TaskRunner
+
+    store = InMemoryTaskStore()
+    runner = TaskRunner(SessionAdapter(graph=_one_node(_work)), store)
+    task_id = await runner.enqueue(title="t", prompt="go")
+    await runner.start()
+    try:
+        async with asyncio.timeout(20):
+            while (await store.get(task_id))["state"] != DONE:
+                await asyncio.sleep(0.02)
+    finally:
+        await runner.shutdown()
+    kinds = [e["type"] for e in await store.get_events(task_id)]
+    assert "content" in kinds and "progress" not in kinds
