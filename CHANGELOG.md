@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.83] - 2026-12-28
+
+### Fixed
+- **A task's event log no longer keeps progress updates.** The `progress` frames added in
+  1.0.82 were written to the task store one by one, so an agent that reports often would
+  have filled it. They are for showing a running turn, and are still on both wires.
+
 ## [1.0.82] - 2026-12-28
 
 ### Added
