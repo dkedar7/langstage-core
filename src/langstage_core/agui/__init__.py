@@ -50,7 +50,7 @@ __all__ = [
 ]
 
 from ..keyhint import describe_error, with_key_hint  # noqa: E402
-from ._turns import TurnGate  # noqa: E402
+from ._turns import TurnGate, one_turn  # noqa: E402
 
 
 def _hinted(message):
@@ -2317,6 +2317,7 @@ def _debug_traceback_extra() -> dict:
     return {}
 
 
+@one_turn(lambda message: {"type": "error", "error": message})
 async def iter_event_frames(
     agent: Any,
     message: str,
@@ -2327,6 +2328,7 @@ async def iter_event_frames(
     extractors: Any = (),
     state: Any = None,
     continue_run: bool = False,
+    _gate: TurnGate,
 ):
     """Drive an ``ag-ui-langgraph`` agent in-process and yield ``event_to_dict``-
     shaped frames — the SAME wire vocabulary ``StreamParser`` + ``event_to_dict``
@@ -2413,7 +2415,7 @@ async def iter_event_frames(
     # An `interrupt` frame went out: the terminal `complete` then says so (gh #152).
     saw_interrupt = False
     dropped: dict = {}
-    gate = TurnGate()  # one turn at a time per thread (gh #281)
+    gate = _gate  # one turn at a time per thread (gh #281)
 
     try:
         # Accept a bare compiled graph, not just a prebuilt LangGraphAgent (gh #117):
@@ -2640,6 +2642,7 @@ async def iter_event_frames(
            **dropped}
 
 
+@one_turn(lambda message: {"status": "error", "error": message})
 async def iter_chunk_frames(
     agent: Any,
     message: str,
@@ -2649,6 +2652,7 @@ async def iter_chunk_frames(
     max_result_len: int = 500,
     extractors: Any = (),
     state: Any = None,
+    _gate: TurnGate,
 ):
     """Drive an ``ag-ui-langgraph`` agent in-process and yield ``status``-keyed
     chunk-dict frames. A ``streaming`` chunk carries exactly ONE payload key — branch on
@@ -2734,7 +2738,7 @@ async def iter_chunk_frames(
     tools = _ToolTracker()
     saw_interrupt = False  # the terminal `complete` names the outcome (gh #152)
     dropped: dict = {}  # gh #276
-    gate = TurnGate()  # one turn at a time per thread (gh #281)
+    gate = _gate  # one turn at a time per thread (gh #281)
 
     try:
         # Auto-wrap a bare compiled graph, exactly as iter_event_frames does (gh #117):
