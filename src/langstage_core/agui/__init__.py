@@ -50,6 +50,7 @@ __all__ = [
 ]
 
 from ..keyhint import describe_error, with_key_hint  # noqa: E402
+from ._progress import add_custom_mode, progress_fields, unwrap  # noqa: E402
 from ._turns import TurnGate, one_turn  # noqa: E402
 
 
@@ -197,7 +198,7 @@ def _run_context(graph: Any, context: Any) -> Any:
 def _agent_class(base: Any) -> Any:
     """The ``LangGraphAgent`` subclass :func:`build_agent` instantiates (cached per base).
 
-    Its one override degrades ag-ui's schema introspection instead of failing the turn
+    Its first override degrades ag-ui's schema introspection instead of failing the turn
     when pydantic can't build a JSON schema for the graph's state (e.g. a stdlib
     ``typing.TypedDict`` on Python 3.11, gh langstage#166). ``clone()`` rebuilds via
     ``type(self)``, so every per-run clone keeps the override.
@@ -236,7 +237,16 @@ def _agent_class(base: Any) -> Any:
                         out["context"] = context
                     else:
                         del out["context"]
+                # get_stream_writer() updates too, not only dispatched ones (gh #282).
+                self._langstage_unwrap = add_custom_mode(out, self.graph)
                 return out
+
+            async def prepare_stream(self, *args, **kwargs):
+                self._langstage_unwrap = False
+                prepared = await super().prepare_stream(*args, **kwargs)
+                if self._langstage_unwrap and prepared.get("stream") is not None:
+                    prepared["stream"] = unwrap(prepared["stream"])
+                return prepared
 
             def _build_command_from_agui_resume(self, entries, *, open_interrupts=None):
                 # Several pending interrupts (parallel branches, gh #278): answer them
@@ -2343,7 +2353,10 @@ async def iter_event_frames(
     ``message_id`` (a change of id is a message boundary), ``tool_end`` carries a real
     ``duration_ms`` when the tool ran through LangChain's tool runtime, and the terminal
     ``complete`` frame carries ``outcome`` (``"complete"`` / ``"interrupted"``). An
-    ``error`` frame is terminal. A finished (non-token-streamed) message is emitted when
+    ``error`` frame is terminal. A ``progress`` frame (``name`` / ``data`` / ``text`` /
+    ``node``) is an update the agent sent about its own work, with LangGraph's
+    ``get_stream_writer()`` or ``(a)dispatch_custom_event`` (gh #282): ``data`` as sent,
+    ``text`` one line to show. A finished (non-token-streamed) message is emitted when
     its node finishes, text before its own tool calls (see :class:`_TurnStream`).
 
     ``agent`` is an already-built ``LangGraphAgent`` (see :func:`build_agent`).
@@ -2562,6 +2575,12 @@ async def iter_event_frames(
                     "interrupt_id": interrupt_id,
                     **dropped,
                 }
+            elif t == "CustomEvent":
+                # What the agent says it is doing, from get_stream_writer() or
+                # (a)dispatch_custom_event (gh #282).
+                fields = progress_fields(ev, current_node)
+                if fields is not None:
+                    yield {"type": "progress", **fields}
             elif t == "MessagesSnapshotEvent":
                 # The final snapshot carries every message the turn produced. Emit the
                 # ones NOT already streamed — content, tool calls, AND tool results —
@@ -2666,6 +2685,8 @@ async def iter_chunk_frames(
       "duration_ms"}`` — ``tool_status`` is ``"success"`` / ``"error"``;
     - ``{"status": "streaming", "extraction": {"tool_name", "extracted_type", "data"}}``
       (successful tool results only);
+    - ``{"status": "streaming", "progress": data, "name", "text", "node"}`` — an update
+      the agent sent about its own work (gh #282);
 
     then ``{"status": "interrupt", "interrupt": {...}}``, and exactly one terminal
     frame: ``{"status": "complete", "outcome": "complete" | "interrupted"}`` or
@@ -2860,6 +2881,12 @@ async def iter_chunk_frames(
                         **dropped,
                     },
                 }
+            elif t == "CustomEvent":
+                fields = progress_fields(ev, current_node)  # gh #282
+                if fields is not None:
+                    yield {"status": "streaming", "progress": fields["data"],
+                           "name": fields["name"], "text": fields["text"],
+                           "node": fields["node"]}
             elif t == "MessagesSnapshotEvent":
                 # Emit the not-yet-streamed content, tool calls, AND tool results from
                 # the final snapshot via the shared _snapshot_items walk. Before gh #91
