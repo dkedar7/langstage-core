@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.81] - 2026-12-28
+
+### Fixed
+- **A stream left unread no longer blocks its thread forever (gh #285, since 1.0.80).** If
+  you stopped reading `iter_event_frames` / `iter_chunk_frames` early and still held the
+  generator (a `break` or a typo in a notebook cell), the next message on that thread hung
+  with no frame or error. A stream that has sat unread for 5 seconds now gives its thread
+  up to the next message: its turn is stopped, and if its reader comes back it gets an
+  `error` frame saying so. `await frames.aclose()` frees the thread at once.
+
 ## [1.0.80] - 2026-12-27
 
 ### Fixed
