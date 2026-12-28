@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.82] - 2026-12-28
+
+### Added
+- **Progress updates (gh #282).** What a tool or node reports about its own work, with
+  LangGraph's `get_stream_writer()` or `(a)dispatch_custom_event`, now reaches both wires
+  as a `progress` frame: `{"type": "progress", "name", "data", "text", "node"}`, or
+  `{"status": "streaming", "progress", "name", "text", "node"}`. `text` is one line ready
+  to show. Both kinds were dropped before, so a long tool looked stuck. The served
+  endpoint sends writer updates as AG-UI `CUSTOM` events, as it did dispatched ones.
+  Agents that send no updates stream exactly as before.
+
 ## [1.0.81] - 2026-12-28
 
 ### Fixed

@@ -59,8 +59,8 @@ async def main():
 asyncio.run(main())
 ```
 
-- **`iter_event_frames`** yields rich, typed frames — `content`, `tool_start`, `tool_end`, `reasoning`, `interrupt`, `extraction`, `complete`, `error` — used by the web and VS Code surfaces.
-- **`iter_chunk_frames`** yields terminal-friendly `status`-keyed chunk dicts — used by the CLI and Jupyter surfaces. A `streaming` chunk carries exactly **one** payload key (`chunk`, `reasoning`, `tool_calls`, `tool_result`, or `extraction`), so branch on the key rather than assuming `chunk`.
+- **`iter_event_frames`** yields rich, typed frames — `content`, `tool_start`, `tool_end`, `reasoning`, `progress`, `interrupt`, `extraction`, `complete`, `error` — used by the web and VS Code surfaces.
+- **`iter_chunk_frames`** yields terminal-friendly `status`-keyed chunk dicts — used by the CLI and Jupyter surfaces. A `streaming` chunk carries exactly **one** payload key (`chunk`, `reasoning`, `tool_calls`, `tool_result`, `extraction`, or `progress`), so branch on the key rather than assuming `chunk`.
 
 `build_agent` attaches an in-memory checkpointer if the graph has none (on a copy — your graph object is never mutated), so multi-turn memory and interrupts work out of the box: build the agent once, reuse it, and pass a `thread_id` per turn to key per-conversation state.
 
@@ -75,6 +75,7 @@ Both wires carry the same information; the table is the contract (keys marked *n
 | `{"type": "tool_start", "id", "name", "args", "node"}` | `{"status": "streaming", "tool_calls": [{"name", "args", "id"}]}` | A tool call (chunk `id` is *new*). |
 | `{"type": "tool_end", "id", "name", "result", "status", "error_message", "duration_ms"}` | `{"status": "streaming", "tool_result", "id", "name", "tool_status", "duration_ms"}` | A tool result (capped at `max_result_len`). `status` / `tool_status` is `"success"` or `"error"`; `duration_ms` is the tool's run time, or `None` when the tool ran outside LangChain's tool runtime (e.g. a hand-written node). Chunk `id` / `name` / `tool_status` / `duration_ms` are *new*; `tool_result` is still the result string. |
 | `{"type": "extraction", "tool_name", "extracted_type", "data"}` | `{"status": "streaming", "extraction": {"tool_name", "extracted_type", "data"}}` | An extractor's output for a **successful** tool result (never emitted for a failed tool). |
+| `{"type": "progress", "name", "data", "text", "node"}` | `{"status": "streaming", "progress", "name", "text", "node"}` | *New in 1.0.82.* An update the agent sent about its own work while it runs, with LangGraph's `get_stream_writer()` (`name` is `"custom"`) or `(a)dispatch_custom_event(name, data)`. `data` (chunk: `progress`) is what it sent; `text` is one line to show: the string itself, or a dict's `progress` / `text` / `message` / `status`, else compact JSON. Not part of the reply. The served endpoint sends both kinds as AG-UI `CUSTOM` events. |
 | `{"type": "interrupt", "action_requests", "review_configs", "allowed_decisions", "hitl"}` | `{"status": "interrupt", "interrupt": {...same keys}}` | A HITL pause; resume with `resume=`. `hitl` is `true` only for a HumanInTheLoopMiddleware request (since 1.0.70). |
 | `{"type": "complete", "outcome"}` | `{"status": "complete", "outcome"}` | Terminal. `outcome` (*new*) is `"interrupted"` if the turn paused on an interrupt, else `"complete"`. |
 | `{"type": "error", "error"}` | `{"status": "error", "error"}` | Terminal — nothing follows it (no `complete`). Content earlier nodes already produced is emitted before it. |
