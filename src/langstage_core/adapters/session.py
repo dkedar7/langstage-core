@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime
 from typing import Any, AsyncIterator
 
-from ..resume import NothingToResumeError, prepare_agent_input
+from ..resume import NothingToResumeError, decisions_resume, prepare_agent_input
 
 
 class Session:
@@ -416,20 +416,6 @@ class SessionAdapter:
                 yield _sse_frame(event)
         finally:
             session.sse_connected = False
-
-
-def decisions_resume(decisions: Any) -> dict[str, Any]:
-    """The ``resume=`` payload for a decision list, or for decision lists keyed by
-    interrupt id (gh #278): ``{"decisions": [...]}``, or
-    ``{interrupt_id: {"decisions": [...]}, ...}``. A value already wrapped as
-    ``{"decisions": [...]}`` is kept as it is.
-    """
-    def wrap(d: Any) -> Any:
-        return d if isinstance(d, dict) and isinstance(d.get("decisions"), list) else {"decisions": d}
-
-    if isinstance(decisions, dict) and not isinstance(decisions.get("decisions"), list):
-        return {iid: wrap(d) for iid, d in decisions.items()}
-    return wrap(decisions)
 
 
 def _sse_frame(event: dict[str, Any]) -> str:

@@ -75,7 +75,7 @@ Both wires carry the same information; the table is the contract (keys marked *n
 | `{"type": "tool_start", "id", "name", "args", "node"}` | `{"status": "streaming", "tool_calls": [{"name", "args", "id"}]}` | A tool call (chunk `id` is *new*). |
 | `{"type": "tool_end", "id", "name", "result", "status", "error_message", "duration_ms"}` | `{"status": "streaming", "tool_result", "id", "name", "tool_status", "duration_ms"}` | A tool result (capped at `max_result_len`). `status` / `tool_status` is `"success"` or `"error"`; `duration_ms` is the tool's run time, or `None` when the tool ran outside LangChain's tool runtime (e.g. a hand-written node). Chunk `id` / `name` / `tool_status` / `duration_ms` are *new*; `tool_result` is still the result string. |
 | `{"type": "extraction", "tool_name", "extracted_type", "data"}` | `{"status": "streaming", "extraction": {"tool_name", "extracted_type", "data"}}` | An extractor's output for a **successful** tool result (never emitted for a failed tool). |
-| `{"type": "progress", "name", "data", "text", "node"}` | `{"status": "streaming", "progress", "name", "text", "node"}` | *New in 1.0.82.* An update the agent sent about its own work while it runs, with LangGraph's `get_stream_writer()` (`name` is `"custom"`) or `(a)dispatch_custom_event(name, data)`. `data` (chunk: `progress`) is what it sent; `text` is one line to show: the string itself, or a dict's `progress` / `text` / `message` / `status`, else compact JSON. Not part of the reply. The served endpoint sends both kinds as AG-UI `CUSTOM` events. |
+| `{"type": "progress", "name", "data", "text", "node"}` | `{"status": "streaming", "progress", "name", "text", "node"}` | *New in 1.0.82.* An update the agent sent about its own work while it runs, with LangGraph's `get_stream_writer()` (`name` is `"custom"`) or `(a)dispatch_custom_event(name, data)`. `data` (chunk: `progress`) is what it sent; `text` is one line to show: the string itself, or a dict's `progress` / `text` / `message` / `status`, else compact JSON. Not part of the reply. The served endpoint sends both kinds as AG-UI `CUSTOM` events. A tool's last update can arrive just after its `tool_end`. |
 | `{"type": "interrupt", "action_requests", "review_configs", "allowed_decisions", "hitl"}` | `{"status": "interrupt", "interrupt": {...same keys}}` | A HITL pause; resume with `resume=`. `hitl` is `true` only for a HumanInTheLoopMiddleware request (since 1.0.70). |
 | `{"type": "complete", "outcome"}` | `{"status": "complete", "outcome"}` | Terminal. `outcome` (*new*) is `"interrupted"` if the turn paused on an interrupt, else `"complete"`. |
 | `{"type": "error", "error"}` | `{"status": "error", "error"}` | Terminal — nothing follows it (no `complete`). Content earlier nodes already produced is emitted before it. |
@@ -237,6 +237,17 @@ async for frame in iter_event_frames(agent, "", thread_id="s1",
 - **Accepted:** the helpers below take either vocabulary, in any case. On `resume=` to a HumanInTheLoopMiddleware request, a decision `type` may be the canonical verb or its alias.
 - **Translated:** when the pending interrupt is a HumanInTheLoopMiddleware request (the `HITLRequest` shape: `action_requests` and `review_configs` lists, each action with a `name`), core rewrites each alias in the `{"decisions": [...]}` envelope to its canonical verb, which is what the middleware reads (it raises on `accept`). Any other interrupt, such as a legacy HumanInterrupt list or your own `interrupt(...)`, gets the payload verbatim, because that graph reads its own vocabulary. The envelope itself is never reshaped.
 
+**Your own `interrupt(...)` gets a plain value (since 1.1.0).** When a person answers through a surface, the web app's chat or task board for example, the graph is resumed with what LangGraph's own docs expect:
+
+| The person chooses | `interrupt("Send the refund?")` returns |
+|---|---|
+| Approve | `True` |
+| Reject | `False` (a reason isn't passed on) |
+| Respond | the typed text, as a string; a complete JSON object or array arrives as a dict or list |
+| Edit | the edited arguments |
+
+So `if interrupt("Send the refund?"): send()` does what it says. To get the decision list instead, put `allowed_decisions` in the payload: `interrupt({"question": "Send it?", "allowed_decisions": ["approve", "reject"]})` returns `{"decisions": [{"type": "approve"}]}`. In your own UI, build the answer with `decisions_resume([{"type": "reject"}])` and pass it as `resume=`; a plain dict you write yourself is never changed.
+
 **Refused answers never reach the graph (since 1.0.58).** When the thread is paused on one HumanInTheLoopMiddleware request, `iter_event_frames` / `iter_chunk_frames` and the served endpoint check `resume=` the way the middleware will: one decision per action, a type that action allows, an `edit` with `edited_action {"name", "args"}`, a `respond` with a text `message`. A refused answer ends the run with an `InvalidDecisionError` error frame (`RUN_ERROR` when served) and nothing is saved, so the same approval can be answered again. A thread that an older version left stuck on a refused answer is cleared on the next resume. To re-prompt before resuming, call `decision_problems(resume, frame)`, which returns `[]` or the reasons; any other interrupt (a legacy HumanInterrupt list, your own `interrupt(...)`, even one with an `action_requests` key) is never checked (since 1.0.72). Every frame has `action_requests`, so the frame's `hitl` flag says which kind it is (since 1.0.70); `TaskRunner.resume` uses the same check.
 
 `normalize_decision` / `is_allowed_decision` (top-level) check a single verb against the pending interrupt, aliases included; `DECISION_VERBS` and `DECISION_ALIASES` hold the table:
@@ -267,7 +278,7 @@ Everything is re-exported from the top-level `langstage_core` package (except th
 | **Host** | `load_agent_spec`, `HostConfig`, `Workspace` | Load a graph from a `module:attr` / `file.py:attr` spec; resolve layered config with `HostConfig.resolve()` (defaults < `langstage.toml` < `LANGSTAGE_*` env < overrides). |
 | **AG-UI bridge** (`langstage_core.agui`) | `build_agent`, `iter_event_frames`, `iter_chunk_frames`, `collect_event_frames` / `collect_chunk_frames` / `run_turn` (→ `TurnResult`), `build_app`, `serve`, `add_agui_endpoint` | Stream any `CompiledGraph` in-process (the `iter_*` mappings), collect one turn into a typed `TurnResult` (the `collect_*` / `run_turn` one-shots), or serve it as an AG-UI HTTP endpoint. |
 | **Session adapter** (top-level; also `langstage_core.adapters`) | `SessionAdapter`, `Session` | A session-scoped driver over the AG-UI agent with a typed terminal `outcome` — the streaming engine behind the web app + task board. |
-| **Input helpers** | `prepare_agent_input`, `create_resume_input`, `normalize_decision`, `is_allowed_decision`, `decision_problems` | Build graph input from a message (+ optional context) or a resume decision; check a decision verb against an interrupt's `allowed_decisions`, or a whole answer against the pending request. |
+| **Input helpers** | `prepare_agent_input`, `create_resume_input`, `normalize_decision`, `is_allowed_decision`, `decision_problems`, `decisions_resume` | Build graph input from a message (+ optional context) or a resume decision; check a decision verb against an interrupt's `allowed_decisions`, or a whole answer against the pending request. |
 | **Extractors** | `ToolExtractor` + built-ins (`ThinkToolExtractor`, `TodoExtractor`, `DisplayInlineExtractor`, `SkillManageExtractor`, `MemoryExtractor`, …) | Turn a tool's result into a structured `extraction` frame; pass `extractors=[...]` to the `iter_*` mappings. An extractor gets the tool's text content, or its artifact for a `content_and_artifact` tool; one with `match_by_shape = True` (`DisplayInlineExtractor`: a `display_type` + `data` dict) is also tried for tools of any name. |
 | **Task engine** | `TaskRunner`, `TaskStore`, `InMemoryTaskStore`, `TASK_TOOLS`, `set_runner`, `get_runner` | Async delegate-and-walk-away worker pool (`enqueue`, `resume`, `followup`, `retry`, `cancel`) + a persistence-agnostic store Protocol; `TASK_TOOLS` are the agent-facing delegation tools. |
 
@@ -291,6 +302,27 @@ Every can't-run failure is a clean one-line `error:` on stderr, never a tracebac
 from langstage_core.agui import build_app
 app = build_app(my_compiled_graph)   # an ASGI (FastAPI) app; run with uvicorn
 ```
+
+**Call it without a client.** `POST /` with these fields streams the turn as server-sent events. This runs against `langstage-agui --demo=tools`, whose "ask me" pauses for an approval:
+
+```bash
+curl -N http://localhost:8050/ -H 'Content-Type: application/json' -d '{
+  "threadId": "t1", "runId": "r1",
+  "messages": [{"id": "m1", "role": "user", "content": "ask me"}],
+  "state": {}, "tools": [], "context": [], "forwardedProps": {}}'
+```
+
+The pause arrives as a `CUSTOM` event named `on_interrupt`; its id is in `rawEvent.id`. Answer it on the same `threadId`:
+
+```bash
+curl -N http://localhost:8050/ -H 'Content-Type: application/json' -d '{
+  "threadId": "t1", "runId": "r2", "messages": [],
+  "state": {}, "tools": [], "context": [], "forwardedProps": {},
+  "resume": [{"interruptId": "<rawEvent.id>", "status": "resolved",
+              "payload": {"decisions": [{"type": "approve"}]}}]}'
+```
+
+The graph gets `payload` exactly as you send it, so answer a plain `interrupt("Send it?")` with `true` or `false`.
 
 **Browser frontends on another origin (CORS).** The server sends no CORS headers by default, so only same-origin pages and non-browser clients can call it. A frontend dev server on another port (`http://localhost:5173` calling `http://localhost:8050`) needs an opt-in allowlist:
 

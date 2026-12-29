@@ -200,7 +200,7 @@ def test_task_runner_resumes_a_custom_interrupt():
             tid = await runner.enqueue(title="t", prompt="hi")
             task = await _wait(runner, tid, {REVIEW_NEEDED} | TERMINAL_STATES)
             assert task["state"] == REVIEW_NEEDED
-            assert await runner.resume(tid, [{"type": "edit"}])
+            assert await runner.resume(tid, [{"type": "respond", "message": "edit"}])
             return await _wait(runner, tid, TERMINAL_STATES)
         finally:
             await runner.shutdown()

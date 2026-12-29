@@ -34,7 +34,7 @@ def pay_graph(work_s=0.4):
     payments = []
 
     async def pay(state):
-        if interrupt({"question": "Pay?"})["decisions"][0]["type"] != "approve":
+        if interrupt({"question": "Pay?", "allowed_decisions": ["approve", "reject"]})["decisions"][0]["type"] != "approve":
             return {"messages": [AIMessage("Not paid.")]}
         await asyncio.sleep(work_s)
         payments.append(1)
