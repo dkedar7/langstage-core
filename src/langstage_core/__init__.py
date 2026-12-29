@@ -50,6 +50,7 @@ from .resume import (
     NothingToResumeError,
     create_resume_input,
     decision_problems,
+    decisions_resume,
     is_allowed_decision,
     normalize_decision,
     prepare_agent_input,
@@ -91,6 +92,7 @@ __all__ = [
     "normalize_decision",
     "is_allowed_decision",
     "decision_problems",
+    "decisions_resume",
     "InvalidDecisionError",
     "NothingToResumeError",
     # Extractors (ToolExtractor protocol + reusable built-ins)

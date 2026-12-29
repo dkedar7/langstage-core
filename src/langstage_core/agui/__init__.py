@@ -50,6 +50,7 @@ __all__ = [
 ]
 
 from ..keyhint import describe_error, with_key_hint  # noqa: E402
+from ..resume import plain_answer_hint  # noqa: E402
 from ._progress import add_custom_mode, progress_fields, unwrap  # noqa: E402
 from ._turns import TurnGate, one_turn  # noqa: E402
 
@@ -2093,6 +2094,8 @@ async def _resume_input_fields(agent, thread_id, resume) -> dict:
     keyed = _keyed_answers(resume, pending)
     if keyed is not None:
         return _keyed_resume_fields(agent, keyed, pending)
+    if len(pending) == 1:
+        resume = _plain_answer(resume, getattr(pending[0], "value", None))
     if isinstance(resume, dict) and isinstance(resume.get("decisions"), list):
         # One decision vocabulary (vscode #114 / #117, see langstage_core.resume): when
         # the thread is paused on a HumanInTheLoopMiddleware request (an
@@ -2135,6 +2138,24 @@ async def _resume_input_fields(agent, thread_id, resume) -> dict:
     return {"forwarded_props": {"command": {"resume": resume}}}
 
 
+def _plain_answer(resume, value):
+    """``resume`` in the form ``interrupt(value)`` reads (gh langstage #276).
+
+    A person's text is JSON-encoded here because the callers decode a string payload:
+    a typed ``94110`` must arrive as that text, not a number.
+    """
+    import json
+
+    from ..resume import ReviewAnswer, answer_value
+
+    answer = answer_value(resume, value)
+    if isinstance(resume, ReviewAnswer) and answer is not resume:
+        resume.sent_plain = True
+        if isinstance(answer, str):
+            return json.dumps(answer)
+    return answer
+
+
 def _keyed_resume_fields(agent, keyed: dict, pending) -> dict:
     """``RunAgentInput`` kwargs for answers keyed by interrupt id (gh #278).
 
@@ -2151,6 +2172,7 @@ def _keyed_resume_fields(agent, keyed: dict, pending) -> dict:
     values = {getattr(p, "id", None): getattr(p, "value", None) for p in pending}
     answers = {}
     for iid, answer in keyed.items():
+        answer = _plain_answer(answer, values.get(iid))
         if (
             isinstance(answer, dict)
             and isinstance(answer.get("decisions"), list)
@@ -2645,7 +2667,8 @@ async def iter_event_frames(
         # and crashing the consumer's `async for` (gh #93). Same treatment build_app.gen() and
         # SessionAdapter already apply; the bare upstream adapter lets node exceptions propagate.
         gate.release()
-        yield {"type": "error", "error": describe_error(exc), **_debug_traceback_extra()}
+        yield {"type": "error", "error": describe_error(exc) + plain_answer_hint(exc, resume),
+               **_debug_traceback_extra()}
         return
     else:
         gate.release()
@@ -2950,7 +2973,8 @@ async def iter_chunk_frames(
         # and crashing the consumer's `async for` (gh #93). Same treatment build_app.gen() and
         # SessionAdapter already apply; the bare upstream adapter lets node exceptions propagate.
         gate.release()
-        yield {"status": "error", "error": describe_error(exc), **_debug_traceback_extra()}
+        yield {"status": "error", "error": describe_error(exc) + plain_answer_hint(exc, resume),
+               **_debug_traceback_extra()}
         return
     else:
         gate.release()

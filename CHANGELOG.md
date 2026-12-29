@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.1.0] - 2026-12-29
+
+### Changed
+- **A person's answer to a plain `interrupt(...)` is a plain value (gh langstage #276).**
+  LangGraph's documented approval is `if interrupt(...):`, but every surface resumed it
+  with `{"decisions": [{"type": "reject"}]}`. That dict is truthy, so clicking **Reject
+  ran the action**. Now Approve is `True`, Reject is `False`, Respond is the typed text
+  (a complete JSON object or array arrives as data) and Edit is the edited arguments. This
+  covers `SessionAdapter.submit_decisions` (the web chat) and `TaskRunner.resume` (the
+  task board).
+- **If your graph reads `interrupt(...)["decisions"]`,** add
+  `"allowed_decisions": ["approve", "reject"]` to the interrupt payload to keep getting the
+  decision list. Without it the turn ends in an error that says so; the action doesn't run.
+- Unchanged: `HumanInTheLoopMiddleware` / `interrupt_on` requests, legacy `HumanInterrupt`
+  lists, any payload with `action_requests`, `review_configs` or `allowed_decisions`, and
+  whatever you pass to `resume=` yourself.
+
+### Added
+- `decisions_resume(decisions)`: the `resume=` payload for a person's decisions, whichever
+  kind of interrupt is waiting. Use it when your own UI has Approve / Reject buttons.
+
 ## [1.0.83] - 2026-12-28
 
 ### Fixed

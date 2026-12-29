@@ -4,6 +4,7 @@ Utilities for resuming from interrupts.
 These functions help create the appropriate input to resume
 a LangGraph agent after an interrupt.
 """
+import json
 from typing import Any
 
 _LANGGRAPH_HINT = (
@@ -234,6 +235,109 @@ def canonicalize_resume(resume: Any) -> Any:
                 changed = True
         out.append(d)
     return {**resume, "decisions": out} if changed else resume
+
+
+class ReviewAnswer(dict):
+    """A ``{"decisions": [...]}`` payload that holds what a *person* chose on a surface.
+
+    A plain dict with the same content is a payload the caller wrote for its own graph
+    and reaches it untouched. This one is an answer in the shared verbs (Approve, Reject,
+    ...), so on resume it is put into the form the paused graph reads
+    (:func:`answer_value`). Build one with :func:`decisions_resume`.
+    """
+
+    #: Set once the graph was sent the plain value instead of the envelope.
+    sent_plain = False
+
+
+def decisions_resume(decisions: Any) -> dict[str, Any]:
+    """The ``resume=`` payload for a person's decisions, for any kind of interrupt.
+
+    ``decisions`` is a decision list (``[{"type": "approve"}]``), such a list already in
+    its ``{"decisions": [...]}`` envelope, or, when several approvals are pending, a map
+    from interrupt id to either (gh #278). Pass the result to ``iter_event_frames`` /
+    ``iter_chunk_frames``. An approval request gets the envelope; a graph's own
+    ``interrupt("Send the refund?")`` gets a plain value: ``True`` for approve,
+    ``False`` for reject, the typed text for respond (gh langstage #276).
+    """
+
+    def wrap(d: Any) -> ReviewAnswer:
+        if isinstance(d, dict) and isinstance(d.get("decisions"), list):
+            return ReviewAnswer(d)
+        return ReviewAnswer(decisions=d)
+
+    if isinstance(decisions, dict) and not isinstance(decisions.get("decisions"), list):
+        return {iid: wrap(d) for iid, d in decisions.items()}
+    return wrap(decisions)
+
+
+def reads_decisions(value: Any) -> bool:
+    """Whether a graph that raised ``interrupt(value)`` expects a decision list back.
+
+    True for a HumanInTheLoopMiddleware request, a legacy ``HumanInterrupt`` (list), and
+    any payload that uses their keys (``action_requests``, ``action_request``,
+    ``review_configs``, ``allowed_decisions``). Anything else, such as a string or
+    LangGraph's own ``{"question": ..., "details": ...}``, is a plain question: its graph
+    gets back exactly the value it is resumed with.
+    """
+    if isinstance(value, dict):
+        keys = ("action_requests", "action_request", "review_configs", "allowed_decisions")
+        return any(k in value for k in keys)
+    if isinstance(value, list):
+        return any(isinstance(i, dict) and reads_decisions(i) for i in value)
+    return False
+
+
+def answer_value(answer: Any, value: Any) -> Any:
+    """What resumes a graph paused on ``interrupt(value)`` with a person's ``answer``.
+
+    Only a :class:`ReviewAnswer` to a plain question changes. LangGraph's documented
+    ``if interrupt(...):`` tests the answer itself, and ``{"decisions": [{"type":
+    "reject"}]}`` is a non-empty dict, so a Reject used to run the action (gh langstage
+    #276). Reject is ``False`` (a reason can't be carried), approve ``True``, respond the
+    typed text (a complete JSON object or array arrives as that dict or list, as in the
+    terminal), edit the edited arguments. Several decisions with any reject are ``False``.
+    """
+    if not isinstance(answer, ReviewAnswer) or reads_decisions(value):
+        return answer
+    decisions = [d for d in answer["decisions"] or () if isinstance(d, dict)]
+    by_verb = {_canonical(d.get("type")): d for d in reversed(decisions)}
+    if "reject" in by_verb:
+        return False
+    if "respond" in by_verb:
+        return _typed_answer(by_verb["respond"].get("message"))
+    if "edit" in by_verb:
+        edited = by_verb["edit"].get("edited_action")
+        return edited["args"] if isinstance(edited, dict) and "args" in edited else True
+    return True if "approve" in by_verb else answer
+
+
+def plain_answer_hint(exc: BaseException, resume: Any) -> str:
+    """What to tell the author of a graph that failed reading a plain answer as a dict.
+
+    Before 1.1.0 every surface sent ``{"decisions": [...]}`` to a plain ``interrupt()``,
+    so a graph written against that does ``answer["decisions"]`` on ``True``.
+    """
+    answers = resume.values() if type(resume) is dict else [resume]
+    if not isinstance(exc, (TypeError, AttributeError)) or not any(
+        isinstance(a, ReviewAnswer) and a.sent_plain for a in answers
+    ):
+        return ""
+    return (
+        " (Since langstage-core 1.1.0 a plain interrupt(...) returns True, False or the "
+        'typed text, not {"decisions": [...]}. Add "allowed_decisions" to the interrupt '
+        "payload to get the decision list.)"
+    )
+
+
+def _typed_answer(message: Any) -> Any:
+    text = message if isinstance(message, str) else ""
+    if text.strip()[:1] in ("{", "["):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
+    return text
 
 
 class InvalidDecisionError(ValueError):
