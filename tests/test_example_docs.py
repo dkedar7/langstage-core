@@ -71,7 +71,8 @@ def test_resume_snippets_use_the_decision_envelope():
         if "resume={" not in compact:
             continue
         seen_any = True
-        assert 'resume={"decisions"' in compact, (
+        # decisions_resume() builds the envelope, for any kind of interrupt (gh #290).
+        assert 'resume={"decisions"' in compact or "resume=decisions_resume(" in compact, (
             f'{label}: a `resume={{...}}` literal must use the decision envelope '
             f'`resume={{"decisions": [...]}}` (gh #85 / #87).'
         )

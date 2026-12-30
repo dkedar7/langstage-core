@@ -105,7 +105,6 @@ def test_other_verbs():
     assert value({"type": "Accept"}) is True
     assert value(APPROVE, REJECT) is False
     assert value({"type": "edit", "edited_action": {"name": "x", "args": {"a": 2}}}) == {"a": 2}
-    assert value({"type": "later"}) == {"decisions": [{"type": "later"}]}
     assert isinstance(decisions_resume({"decisions": [APPROVE]}), ReviewAnswer)
 
 

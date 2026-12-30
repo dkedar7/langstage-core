@@ -80,7 +80,7 @@ Both wires carry the same information; the table is the contract (keys marked *n
 | `{"type": "complete", "outcome"}` | `{"status": "complete", "outcome"}` | Terminal. `outcome` (*new*) is `"interrupted"` if the turn paused on an interrupt, else `"complete"`. |
 | `{"type": "error", "error"}` | `{"status": "error", "error"}` | Terminal — nothing follows it (no `complete`). Content earlier nodes already produced is emitted before it. |
 
-Frames arrive in message order: a node that returns a *finished* `AIMessage` (no token streaming — `model.invoke()`, a router, a canned reply) is emitted when that node finishes, its text before its own tool calls (also when the agent runs as a subgraph node of a supervisor graph); a token-streamed message is sent once, whichever ids its chunks carry (the OpenAI Responses API uses two); and the served AG-UI endpoint (`build_app` / `serve`) streams the same `TEXT_MESSAGE_*` / `TOOL_CALL_*` events the in-process wires are built from.
+Frames arrive in message order: a node that returns a *finished* `AIMessage` (no token streaming — `model.invoke()`, a router, a canned reply) is emitted when that node finishes, its text before its own tool calls (also when the agent runs as a subgraph node of a supervisor graph); a token-streamed message is sent once, whichever ids its chunks carry (the OpenAI Responses API uses two); a model call tagged `nostream` (`llm.with_config(tags=["nostream"])`, LangGraph's way to hide a router's or classifier's own call) is left out; and the served AG-UI endpoint (`build_app` / `serve`) streams the same `TEXT_MESSAGE_*` / `TOOL_CALL_*` events the in-process wires are built from.
 
 #### See every frame type, keyless
 
@@ -210,9 +210,11 @@ Driving a task after `enqueue` (each returns `False` when the task isn't in a st
 
 ### Human-in-the-loop (interrupt → resume)
 
-When the graph calls `interrupt(...)`, you get an `interrupt` frame; resume by passing the decision back via `resume=`:
+When the graph calls `interrupt(...)`, you get an `interrupt` frame; resume by passing the person's decision back via `resume=`:
 
 ```python
+from langstage_core import decisions_resume
+
 async for frame in iter_event_frames(agent, "run it", thread_id="s1"):
     if frame["type"] == "interrupt":
         # frame["action_requests"], frame["allowed_decisions"]
@@ -220,9 +222,11 @@ async for frame in iter_event_frames(agent, "run it", thread_id="s1"):
 
 # next turn resumes the same thread with the user's decision
 async for frame in iter_event_frames(agent, "", thread_id="s1",
-                                     resume={"decisions": [{"type": "approve"}]}):
+                                     resume=decisions_resume([{"type": "reject"}])):
     ...
 ```
+
+Build the answer with `decisions_resume`, as above, or `create_resume_input(decisions=[...])`: both work for every kind of interrupt. A hand-written `{"decisions": [{"type": "reject"}]}` reaches your own `interrupt("Send it?")` as that dict, which counts as true in `if interrupt(...):`.
 
 **Decision verbs.** Core uses one vocabulary, LangChain's `HumanInTheLoopMiddleware` verbs:
 
@@ -246,9 +250,9 @@ async for frame in iter_event_frames(agent, "", thread_id="s1",
 | Respond | the typed text, as a string; a complete JSON object or array arrives as a dict or list |
 | Edit | the edited arguments |
 
-So `if interrupt("Send the refund?"): send()` does what it says. To get the decision list instead, put `allowed_decisions` in the payload: `interrupt({"question": "Send it?", "allowed_decisions": ["approve", "reject"]})` returns `{"decisions": [{"type": "approve"}]}`. In your own UI, build the answer with `decisions_resume([{"type": "reject"}])` and pass it as `resume=`; a plain dict you write yourself is never changed.
+So `if interrupt("Send the refund?"): send()` does what it says. To get the decision list instead, put `allowed_decisions` in the payload: `interrupt({"question": "Send it?", "allowed_decisions": ["approve", "reject"]})` returns `{"decisions": [{"type": "approve"}]}`. In your own UI, build the answer with `decisions_resume([{"type": "reject"}])` and pass it as `resume=`; a plain dict you write yourself is never changed. An answer to a plain question with no decision, or one core doesn't know (`deny`), is refused with an `InvalidDecisionError` and the approval stays pending (since 1.1.1).
 
-**Refused answers never reach the graph (since 1.0.58).** When the thread is paused on one HumanInTheLoopMiddleware request, `iter_event_frames` / `iter_chunk_frames` and the served endpoint check `resume=` the way the middleware will: one decision per action, a type that action allows, an `edit` with `edited_action {"name", "args"}`, a `respond` with a text `message`. A refused answer ends the run with an `InvalidDecisionError` error frame (`RUN_ERROR` when served) and nothing is saved, so the same approval can be answered again. A thread that an older version left stuck on a refused answer is cleared on the next resume. To re-prompt before resuming, call `decision_problems(resume, frame)`, which returns `[]` or the reasons; any other interrupt (a legacy HumanInterrupt list, your own `interrupt(...)`, even one with an `action_requests` key) is never checked (since 1.0.72). Every frame has `action_requests`, so the frame's `hitl` flag says which kind it is (since 1.0.70); `TaskRunner.resume` uses the same check.
+**Refused answers never reach the graph (since 1.0.58).** When the thread is paused on one HumanInTheLoopMiddleware request, `iter_event_frames` / `iter_chunk_frames` and the served endpoint check `resume=` the way the middleware will: one decision per action, a type that action allows, an `edit` with `edited_action {"name", "args"}`, a `respond` with a text `message`. A refused answer ends the run with an `InvalidDecisionError` error frame (`RUN_ERROR` when served) and nothing is saved, so the same approval can be answered again. A thread that an older version left stuck on a refused answer is cleared on the next resume. To re-prompt before resuming, call `decision_problems(resume, frame)`, which returns `[]` or the reasons; a payload you wrote yourself for any other interrupt (a legacy HumanInterrupt list, your own `interrupt(...)`, even one with an `action_requests` key) is never checked (since 1.0.72). Every frame has `action_requests`, so the frame's `hitl` flag says which kind it is (since 1.0.70); `TaskRunner.resume` uses the same check.
 
 `normalize_decision` / `is_allowed_decision` (top-level) check a single verb against the pending interrupt, aliases included; `DECISION_VERBS` and `DECISION_ALIASES` hold the table:
 

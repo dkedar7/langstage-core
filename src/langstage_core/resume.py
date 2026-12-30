@@ -25,7 +25,10 @@ def create_resume_input(
     Args:
         decisions: List of decision dicts for action requests.
             Each decision should have a 'type' key (e.g., "approve",
-            "reject", "edit") and may have additional fields.
+            "reject", "edit") and may have additional fields. Over the streaming path
+            a graph's own ``interrupt("Send it?")`` gets ``True`` / ``False`` / the typed
+            text (see :func:`decisions_resume`); passed to ``graph.stream(...)`` yourself,
+            it gets ``{"decisions": [...]}``.
         value: Simple value to resume with (for simple interrupts).
             Use this for interrupts that just need a boolean or
             simple confirmation.
@@ -66,7 +69,7 @@ def create_resume_input(
         raise ModuleNotFoundError(_LANGGRAPH_HINT, name="langgraph") from exc
 
     if decisions is not None:
-        return Command(resume={"decisions": decisions})
+        return Command(resume=decisions_resume(decisions))
     else:
         return Command(resume=value)
 
@@ -297,6 +300,8 @@ def answer_value(answer: Any, value: Any) -> Any:
     #276). Reject is ``False`` (a reason can't be carried), approve ``True``, respond the
     typed text (a complete JSON object or array arrives as that dict or list, as in the
     terminal), edit the edited arguments. Several decisions with any reject are ``False``.
+    An answer with no verb, or one that isn't known, is refused before it gets here
+    (:func:`decision_problems`).
     """
     if not isinstance(answer, ReviewAnswer) or reads_decisions(value):
         return answer
@@ -414,6 +419,17 @@ def _allowed_for(i: int, action: Any, interrupt: dict) -> list:
     return list(allowed) if isinstance(allowed, (list, tuple)) and allowed else list(DECISION_VERBS)
 
 
+def _plain_answer_problems(decisions: Any) -> list[str]:
+    known = ", ".join(DECISION_VERBS)
+    if not isinstance(decisions, list) or not decisions:
+        return [f"the answer has no decision; send one of: {known}"]
+    return [
+        f"decision {i + 1}: {d!r} is not a known decision; its type must be one of: {known}"
+        for i, d in enumerate(decisions)
+        if not isinstance(d, dict) or normalize_decision(d.get("type")) is None
+    ]
+
+
 def decision_problems(resume: Any, interrupt: Any) -> list[str]:
     """What is wrong with ``resume`` as the answer to ``interrupt``; ``[]`` when it's fine.
 
@@ -422,9 +438,11 @@ def decision_problems(resume: Any, interrupt: Any) -> list[str]:
     The checks are the middleware's own: a ``{"decisions": [...]}`` envelope with one
     decision per action, each a type that action allows (aliases such as ``accept``
     count), an ``edit`` carrying ``edited_action`` ``{"name": str, "args": dict}``, a
-    ``respond`` carrying a text ``message``. Any other interrupt (a legacy
-    ``HumanInterrupt`` list, a custom ``interrupt(...)``) reads its own payload, so it
-    is never checked here and always returns ``[]``.
+    ``respond`` carrying a text ``message``. A person's answer (:func:`decisions_resume`)
+    to a plain question must have at least one decision, each of a known type: it can't
+    be turned into a yes or a no otherwise (gh #290). Anything else sent to a legacy
+    ``HumanInterrupt`` list or a custom ``interrupt(...)`` is that graph's own payload,
+    so it isn't checked and returns ``[]``.
 
     Surfaces can call it to re-prompt before resuming::
 
@@ -433,6 +451,8 @@ def decision_problems(resume: Any, interrupt: Any) -> list[str]:
             ...  # show them and ask again
     """
     if not _is_hitl_request(interrupt):
+        if isinstance(resume, ReviewAnswer) and not reads_decisions(interrupt):
+            return _plain_answer_problems(resume["decisions"])
         return []
     actions = interrupt["action_requests"]
     if not isinstance(resume, dict) or not isinstance(resume.get("decisions"), list):
