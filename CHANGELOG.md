@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.1.1] - 2026-12-30
+
+### Fixed
+- **Reject can no longer run the action through the other resume helpers** (gh #290).
+  1.1.0 fixed the stages' own buttons, but `create_resume_input(decisions=...)`,
+  `prepare_agent_input(decisions=...)` and the README's first example still sent
+  `{"decisions": [{"type": "reject"}]}` to a plain `interrupt(...)`, which counts as true in
+  `if interrupt(...):`. Both helpers now build the answer with `decisions_resume`, so the
+  graph gets `True` or `False`. A graph that reads `interrupt(...)["decisions"]` needs
+  `allowed_decisions` in its payload, as in 1.1.0.
+- **An answer core can't read is refused, not taken as a yes** (gh #290): `deny`,
+  `rejected` or an empty list, sent to a plain question through `TaskRunner.resume`,
+  `submit_decisions` or `decisions_resume`. The approval stays pending.
+- **Charts and other rich content show with an async SQLite checkpointer** (gh #291), the
+  one `langstage run` uses. A tool's result could be sent from the checkpoint before the
+  tool's own events were read, without its artifact or duration. After a Reject, a finished
+  call was also announced again and its card kept spinning.
+- **A model call tagged `nostream` stays out of the reply** (gh #292), as it does in
+  LangGraph's `stream_mode="messages"`. A router's or classifier's output was printed as
+  part of the answer, including in piped output.
+
 ## [1.1.0] - 2026-12-29
 
 ### Changed

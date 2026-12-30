@@ -312,8 +312,7 @@ _RESUME_NOISE = ("deprecated", "failed to parse")
 @pytest.mark.parametrize(
     "resume, expected",
     [
-        (create_resume_input(decisions=[{"type": "approve"}]),
-         "{'decisions': [{'type': 'approve'}]}"),
+        (create_resume_input(decisions=[{"type": "approve"}]), "True"),  # gh #290
         ({"decisions": [{"type": "reject"}]}, "{'decisions': [{'type': 'reject'}]}"),
         ("yes go ahead", "'yes go ahead'"),   # plain text: cli #137's parse warning
         ('{"x": 1}', "{'x': 1}"),              # a JSON string still decodes, as before

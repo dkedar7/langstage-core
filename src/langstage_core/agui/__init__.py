@@ -196,6 +196,11 @@ def _run_context(graph: Any, context: Any) -> Any:
     return {k: v for k, v in context.items() if k not in _CONFIGURABLE_INTERNAL and not k.startswith("__")}
 
 
+def _is_nostream(raw: dict) -> bool:
+    """Whether a raw model event is from a call tagged ``nostream`` (LangGraph's opt-out)."""
+    return "nostream" in (raw.get("tags") or ())
+
+
 def _agent_class(base: Any) -> Any:
     """The ``LangGraphAgent`` subclass :func:`build_agent` instantiates (cached per base).
 
@@ -248,6 +253,17 @@ def _agent_class(base: Any) -> Any:
                 if self._langstage_unwrap and prepared.get("stream") is not None:
                     prepared["stream"] = unwrap(prepared["stream"])
                 return prepared
+
+            async def _handle_single_event(self, event, state):
+                # A model tagged ``nostream`` is a node's own call (a router, a
+                # classifier): LangGraph leaves its tokens out of ``stream_mode=
+                # "messages"``, but the adapter sent them as the reply (gh #292). If the
+                # node returns the message, _TurnStream sends it whole. Usage is still
+                # counted, from the call's end event.
+                if event.get("event") == "on_chat_model_stream" and _is_nostream(event):
+                    return
+                async for out in super()._handle_single_event(event, state):
+                    yield out
 
             def _build_command_from_agui_resume(self, entries, *, open_interrupts=None):
                 # Several pending interrupts (parallel branches, gh #278): answer them
@@ -1285,6 +1301,12 @@ class _TurnStream:
         self._reasoning_owner: dict[str, str] = {}  # reasoning event id -> message id
         self._reasoning_runs: set = set()  # model calls that streamed reasoning
         self._model_run: str | None = None  # the model call streaming right now
+        # How far the events read so far reach, to tell when the checkpoint is ahead of
+        # them (gh #291): the last top-level step with a finished node, the node runs
+        # still open (run id -> step), and the step of the checkpoint last read.
+        self._read_step: int | None = None
+        self._open_nodes: dict[str, int] = {}
+        self._checkpoint_step: int | None = None
 
     def this_turn(self, messages) -> list:
         """``messages`` minus those already in the checkpoint before this run.
@@ -1374,13 +1396,15 @@ class _TurnStream:
         meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
         data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
         node = meta.get("langgraph_node")
+        if node and raw.get("name") == node:
+            self._note_progress(kind, raw.get("run_id"), meta)
         if kind in ("on_chat_model_stream", "on_chat_model_end"):
             self._note_model_ids(raw.get("run_id"), data.get("chunk"), data.get("output"))
             if kind == "on_chat_model_stream" and raw.get("run_id") is not None:
                 # The adapter sends this RawEvent before the events it derives from
                 # the chunk, so the reasoning events that follow belong to this call.
                 self._model_run = str(raw["run_id"])
-                if _message_reasoning(data.get("chunk")):
+                if _message_reasoning(data.get("chunk")) and not _is_nostream(raw):
                     self._reasoning_runs.add(self._model_run)
         elif kind == "on_chain_end" and node and raw.get("name") == node:
             self._note_update(node, data.get("output"))
@@ -1396,6 +1420,30 @@ class _TurnStream:
                         self._note_update(name, update)
                         if not namespace:  # a subgraph's own writes: see gh #240
                             self._keep_update_messages(name, update)
+
+    def _note_progress(self, kind, run_id, meta) -> None:
+        """Follow which top-level steps the reader has seen start and finish (gh #291)."""
+        step = meta.get("langgraph_step")
+        ns = meta.get("langgraph_checkpoint_ns") or ""
+        if not isinstance(step, int) or run_id is None or "|" in ns:
+            return  # "|" joins a subgraph's namespace to its parent's; it counts its own steps
+        if kind == "on_chain_start":
+            self._open_nodes[str(run_id)] = step
+        elif kind == "on_chain_end" and self._open_nodes.pop(str(run_id), None) is not None:
+            self._read_step = max(step, self._read_step or 0)
+
+    def _checkpoint_is_ahead(self) -> bool:
+        """Whether the checkpoint holds a step whose events haven't been read yet.
+
+        The graph runs ahead of whoever reads it, always so with an async saver. What
+        such a step wrote is not a finished message the stream missed: its own events
+        are on their way, with the tool's artifact and timing, in the right order.
+        """
+        if self._checkpoint_step is None or self._read_step is None:
+            return False
+        return self._checkpoint_step > self._read_step or any(
+            step <= self._checkpoint_step for step in self._open_nodes.values()
+        )
 
     def _note_model_ids(self, run_id, *messages) -> None:
         """Record the id of a model call's chunk (or its finished message) under the
@@ -1467,6 +1515,8 @@ class _TurnStream:
                 aget_state, {"configurable": {"thread_id": self.thread_id}})
         except Exception:  # noqa: BLE001 - best-effort; never fatal to the turn
             return None
+        step = (getattr(state, "metadata", None) or {}).get("step")
+        self._checkpoint_step = step if isinstance(step, int) else None
         values = getattr(state, "values", None)
         if values is None:
             return []
@@ -1541,7 +1591,9 @@ class _TurnStream:
             out.extend(await self._subgraph_states(aget_state, sub_state, depth + 1))
         return out
 
-    async def _flush(self):
+    async def _flush(self, *, final: bool = False):
+        """Send this turn's finished messages that weren't streamed. Unless ``final``, a
+        message from a step the reader hasn't reached waits for that step (gh #291)."""
         self._sync_streamed_aliases()
         if self._pre_ids is None:
             return
@@ -1557,10 +1609,14 @@ class _TurnStream:
             msgs = list(msgs) + list(self._update_messages.values())
         if not msgs:
             return
-        new = [
-            _as_snapshot_message(m) for m in msgs
+        fresh = [
+            m for m in msgs
             if getattr(m, "id", None) is not None and str(m.id) not in self._pre_ids
         ]
+        if not final and self._checkpoint_is_ahead():
+            # Every step already read has reported its messages (``_note_update``).
+            fresh = [m for m in fresh if str(m.id) in self._node_by_message]
+        new = [_as_snapshot_message(m) for m in fresh]
         if not new:
             return
         import json
@@ -1650,7 +1706,7 @@ class _TurnStream:
                 if t == "RawEvent":
                     self._on_raw(getattr(ev, "event", None))
                 elif t in ("StepFinishedEvent", "MessagesSnapshotEvent", "RunErrorEvent"):
-                    async for synth in self._flush():
+                    async for synth in self._flush(final=t != "StepFinishedEvent"):
                         yield synth
                     if t == "RunErrorEvent" and failure:
                         # The graph raised and ag-ui-langgraph turned it into this event:
@@ -1703,7 +1759,7 @@ class _TurnStream:
         except Exception:
             # A node raised mid-turn: surface what earlier nodes already produced and
             # committed before the error propagates (gh langstage-vscode #105).
-            async for synth in self._flush():
+            async for synth in self._flush(final=True):
                 yield synth
             raise
         finally:
@@ -2142,7 +2198,8 @@ def _plain_answer(resume, value):
     """``resume`` in the form ``interrupt(value)`` reads (gh langstage #276).
 
     A person's text is JSON-encoded here because the callers decode a string payload:
-    a typed ``94110`` must arrive as that text, not a number.
+    a typed ``94110`` must arrive as that text, not a number. An answer the graph reads
+    as a decision list goes on as a plain dict.
     """
     import json
 
@@ -2153,7 +2210,7 @@ def _plain_answer(resume, value):
         resume.sent_plain = True
         if isinstance(answer, str):
             return json.dumps(answer)
-    return answer
+    return dict(answer) if isinstance(answer, ReviewAnswer) else answer
 
 
 def _keyed_resume_fields(agent, keyed: dict, pending) -> dict:
