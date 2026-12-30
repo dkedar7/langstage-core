@@ -17,7 +17,7 @@ identically. langstage-core is the shared SDK/runtime behind the family:
 
 ## Who it's for
 
-The other five family repos (its primary consumer), plus third-party developers embedding a
+The other family packages (its primary consumers), plus third-party developers embedding a
 LangGraph agent behind AG-UI. It is a library, not an application.
 
 ## In scope
@@ -40,9 +40,12 @@ LangGraph agent behind AG-UI. It is a library, not an application.
 
 ## How this fits the family
 
-langstage-core is the hub; the surfaces (web, cli, jupyter, vscode) are thin consumers, and
+langstage-core is the hub; the surfaces (web, cli, jupyter, vscode, codraft) are thin consumers, and
 langstage-hermes is an opinionated agent built on top. The strongest signal that a
 leaf-repo issue actually belongs here: its fix would otherwise be duplicated across surfaces.
+
+The family's own objective, and how decisions get made across it, are in
+[langstage-docs](https://github.com/dkedar7/langstage-docs/blob/main/OBJECTIVES.md).
 
 ## Using this to triage
 
