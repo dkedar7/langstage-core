@@ -51,6 +51,12 @@ __all__ = [
 
 from ..keyhint import describe_error, with_key_hint  # noqa: E402
 from ..resume import plain_answer_hint  # noqa: E402
+from ._parallel import (  # noqa: E402
+    ModelCallState,
+    close_unfinished,
+    is_node_end,
+    one_message_at_a_time,
+)
 from ._progress import add_custom_mode, progress_fields, unwrap  # noqa: E402
 from ._turns import TurnGate, one_turn  # noqa: E402
 
@@ -262,8 +268,14 @@ def _agent_class(base: Any) -> Any:
                 # counted, from the call's end event.
                 if event.get("event") == "on_chat_model_stream" and _is_nostream(event):
                     return
-                async for out in super()._handle_single_event(event, state):
-                    yield out
+                if is_node_end(event):
+                    for end in close_unfinished(self, event):
+                        yield end
+                # Each model call has its own message in progress, so calls that stream
+                # at the same time don't write into one another's (gh #295).
+                with ModelCallState(self, event):
+                    async for out in super()._handle_single_event(event, state):
+                        yield out
 
             def _build_command_from_agui_resume(self, entries, *, open_interrupts=None):
                 # Several pending interrupts (parallel branches, gh #278): answer them
@@ -1118,7 +1130,9 @@ def _install_run_failure_capture() -> None:
         logger.addFilter(_CaptureRunFailure())
 
 
-CANCELLED_TOOL_RESULT = "Cancelled by user: the turn was stopped before this tool returned a result."
+CANCELLED_TOOL_RESULT = (
+    "No result: the turn ended before this tool returned one. It was stopped, or the tool failed."
+)
 
 
 def _is_resume_run(run_input) -> bool:
@@ -1342,6 +1356,10 @@ class _TurnStream:
             return default
         return self._node_by_message.get(str(message_id), default)
 
+    def ids_of(self, message_id) -> set:
+        """Every id the model call that streamed ``message_id`` used (gh #242)."""
+        return self._ids_of_message.get(message_id) or set()
+
     def node_of_reasoning(self, reasoning_id, default: str) -> str:
         """The node whose message owns reasoning ``reasoning_id`` (one sent from the
         checkpoint), else ``default``."""
@@ -1404,6 +1422,12 @@ class _TurnStream:
                 # The adapter sends this RawEvent before the events it derives from
                 # the chunk, so the reasoning events that follow belong to this call.
                 self._model_run = str(raw["run_id"])
+                chunk = data.get("chunk")
+                chunk_id = chunk.get("id") if isinstance(chunk, dict) else getattr(chunk, "id", None)
+                if node and chunk_id is not None:
+                    # Known now, not at the node's end: with parallel branches the
+                    # current step can be another node's (gh #295).
+                    self._node_by_message.setdefault(str(chunk_id), node)
                 if _message_reasoning(data.get("chunk")) and not _is_nostream(raw):
                     self._reasoning_runs.add(self._model_run)
         elif kind == "on_chain_end" and node and raw.get("name") == node:
@@ -2551,7 +2575,7 @@ async def iter_event_frames(
         # node can error — shared with iter_chunk_frames and the served endpoint
         # (gh #140, langstage-cli #119, langstage-vscode #105/#108).
         stream = _TurnStream(agent, run_input)
-        async for ev in stream.events():
+        async for ev in one_message_at_a_time(stream.events(), stream.ids_of):  # gh #295
             t = type(ev).__name__
             if t == "StepStartedEvent":
                 step = getattr(ev, "step_name", None)
@@ -2863,7 +2887,7 @@ async def iter_chunk_frames(
         # Finished messages surface at the step that produced them (see _TurnStream;
         # gh #140, langstage-cli #119, langstage-vscode #105/#108).
         stream = _TurnStream(agent, run_input)
-        async for ev in stream.events():
+        async for ev in one_message_at_a_time(stream.events(), stream.ids_of):  # gh #295
             t = type(ev).__name__
             if t == "StepStartedEvent":
                 step = getattr(ev, "step_name", None)

@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Branches that stream at the same time keep their own words** (gh #295). In a fan-out
+  graph, or with subagents called in parallel, the replies were mixed word by word into one
+  message, and so were tool arguments; the turn still said `complete`. Each message now has
+  its own `message_id`, text and arguments on every wire. Frames send overlapping messages
+  one after the other, the first one live, and `TurnResult.text` and a task's `result`
+  keep each message whole.
+- Two answers to one paused task at the same instant were both accepted and logged. The
+  second `resume`, `followup` or `retry` now returns `False`.
+- A task cancelled the moment a worker picked it up could still run.
+- `langstage-agui -m --json` includes `interrupts` and `message_dropped`.
+- `InMemoryTaskStore.list()` is newest first for tasks created in the same second too.
+- After a tool raised, the next turn told the model the user had cancelled it. The note now
+  says the turn ended before the tool returned a result.
+
+### Changed
+- `[agui]` needs `ag-ui-langgraph` 0.0.46 or later. Approvals and reasoning already failed on
+  the older ones with a current LangGraph.
+
 ## [1.1.1] - 2026-12-30
 
 ### Fixed

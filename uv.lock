@@ -1006,8 +1006,8 @@ stub = [
 
 [package.metadata]
 requires-dist = [
-    { name = "ag-ui-langgraph", extras = ["fastapi"], marker = "extra == 'agui'", specifier = ">=0.0.41" },
-    { name = "ag-ui-langgraph", extras = ["fastapi"], marker = "extra == 'dev'", specifier = ">=0.0.41" },
+    { name = "ag-ui-langgraph", extras = ["fastapi"], marker = "extra == 'agui'", specifier = ">=0.0.46" },
+    { name = "ag-ui-langgraph", extras = ["fastapi"], marker = "extra == 'dev'", specifier = ">=0.0.46" },
     { name = "deepagents", marker = "extra == 'demo'", specifier = ">=0.3" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.100" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.100" },
