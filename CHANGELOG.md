@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [1.1.2] - 2026-12-31
 
 ### Fixed
 - **Branches that stream at the same time keep their own words** (gh #295). In a fan-out
