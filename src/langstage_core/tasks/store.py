@@ -133,6 +133,8 @@ class InMemoryTaskStore:
         if parent_id is not None:
             items = [t for t in items if t.get("parent_id") == parent_id]
         # newest first by created_at
+        # (one-second precision, so tasks of the same second keep the later one first)
+        items.reverse()
         items.sort(key=lambda t: t.get("created_at", ""), reverse=True)
         return [dict(t) for t in items]  # type: ignore[misc]
 

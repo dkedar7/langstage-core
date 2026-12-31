@@ -21,6 +21,7 @@ atomic claim is only atomic within one process — run one server worker.
 from __future__ import annotations
 
 import asyncio
+import functools
 import contextvars
 import logging
 import uuid
@@ -55,6 +56,21 @@ current_task_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
 _TERMINAL_EVENT_TYPES = frozenset({"complete", "error", "cancelled"})
 
 
+def _one_answer_at_a_time(method: Any) -> Any:
+    """Let one resume / follow-up / retry read and change a task's state at a time.
+
+    Two answers to one approval at the same instant both read ``review_needed`` and were
+    both accepted and logged, though only one ran. The second now returns ``False``.
+    """
+
+    @functools.wraps(method)
+    async def wrapper(self: TaskRunner, *args: Any, **kwargs: Any) -> Any:
+        async with self._answering:
+            return await method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class TaskRunner:
     """Runs delegated tasks on the app's asyncio loop. See module docstring."""
 
@@ -77,6 +93,7 @@ class TaskRunner:
         self._workers: list[asyncio.Task] = []
         self._side_tasks: set[asyncio.Task] = set()  # resume runs, etc.
         self._wake = asyncio.Event()
+        self._answering = asyncio.Lock()  # see _one_answer_at_a_time
         self._started = False
 
     @property
@@ -160,6 +177,7 @@ class TaskRunner:
             self._adapter.cancel(task["thread_id"])
         return True
 
+    @_one_answer_at_a_time
     async def resume(
         self, task_id: str, decisions: list[dict[str, Any]] | dict[str, Any]
     ) -> bool:
@@ -239,6 +257,7 @@ class TaskRunner:
         t.add_done_callback(self._side_tasks.discard)
         return True
 
+    @_one_answer_at_a_time
     async def followup(self, task_id: str, message: str) -> bool:
         """Send a follow-up message to a finished task's thread (talk-back).
 
@@ -278,6 +297,7 @@ class TaskRunner:
             current_task_id.reset(token)
         await self._await_run(task_id, session)
 
+    @_one_answer_at_a_time
     async def retry(self, task_id: str) -> bool:
         """Re-queue a ``failed`` / ``cancelled`` task on the same thread.
 
@@ -332,6 +352,9 @@ class TaskRunner:
         # from its checkpoint instead of re-sending the prompt and starting over
         # (gh #249). A new task's thread has no checkpoint, so it starts fresh.
         resumable = await self._has_unfinished_run(task["thread_id"])
+        current = await self._store.get(task_id)
+        if current is not None and current.get("state") != ONGOING:
+            return  # cancelled since it was claimed, with no run to stop yet
         token = current_task_id.set(task_id)
         try:
             if resumable:

@@ -83,6 +83,8 @@ def _run_message_to(graph: Any, message: str, *, as_json: bool, config: Any, out
                 "extractions": [],
                 "reasoning": "",
                 "interrupt": None,
+                "interrupts": [],
+                "message_dropped": False,
                 "error": detail,
                 "traceback": tb,
             }), file=out)
@@ -111,6 +113,8 @@ def _run_message_to(graph: Any, message: str, *, as_json: bool, config: Any, out
             "extractions": result.extractions,
             "reasoning": result.reasoning,
             "interrupt": result.interrupt,
+            "interrupts": result.interrupts,
+            "message_dropped": result.message_dropped,
             "error": result.error,
             "traceback": result.traceback,  # non-null on error under LANGSTAGE_DEBUG (gh #132)
         }), file=out)

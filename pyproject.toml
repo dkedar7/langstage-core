@@ -57,7 +57,7 @@ demo = [
 agui = [
     # Adopt the official, MIT, standalone LangGraph->AG-UI adapter for the wire.
     # [fastapi] pulls the ASGI endpoint helper; uvicorn serves it.
-    "ag-ui-langgraph[fastapi]>=0.0.41",
+    "ag-ui-langgraph[fastapi]>=0.0.46",
     "uvicorn>=0.30",
 ]
 real = [
@@ -76,7 +76,7 @@ dev = [
     "rich>=13.0",
     "fastapi>=0.100",
     "httpx>=0.25",
-    "ag-ui-langgraph[fastapi]>=0.0.41",
+    "ag-ui-langgraph[fastapi]>=0.0.46",
     "uvicorn>=0.30",
     # The async SQLite checkpointer the web app uses: node attribution must not depend
     # on when its write lands (gh #188).

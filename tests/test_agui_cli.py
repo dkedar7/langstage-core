@@ -244,6 +244,7 @@ class TestMessage:
         assert rc == 0
         data = json.loads(out)
         assert data["outcome"] == "complete"
+        assert data["interrupts"] == [] and data["message_dropped"] is False
         assert set(data) >= {
             "text", "outcome", "tool_calls", "extractions", "reasoning", "interrupt", "error",
         }
