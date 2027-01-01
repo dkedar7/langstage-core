@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [1.1.3] - 2027-01-01
 
 ### Fixed
 - **An edit without its new values is refused, not taken as a yes** (gh #301). On a plain
