@@ -300,7 +300,8 @@ def answer_value(answer: Any, value: Any) -> Any:
     #276). Reject is ``False`` (a reason can't be carried), approve ``True``, respond the
     typed text (a complete JSON object or array arrives as that dict or list, as in the
     terminal), edit the edited arguments. Several decisions with any reject are ``False``.
-    An answer with no verb, or one that isn't known, is refused before it gets here
+    An answer with no verb, one that isn't known, or an edit without its new values is
+    refused before it gets here
     (:func:`decision_problems`).
     """
     if not isinstance(answer, ReviewAnswer) or reads_decisions(value):
@@ -312,8 +313,7 @@ def answer_value(answer: Any, value: Any) -> Any:
     if "respond" in by_verb:
         return _typed_answer(by_verb["respond"].get("message"))
     if "edit" in by_verb:
-        edited = by_verb["edit"].get("edited_action")
-        return edited["args"] if isinstance(edited, dict) and "args" in edited else True
+        return by_verb["edit"]["edited_action"]["args"]
     return True if "approve" in by_verb else answer
 
 
@@ -423,11 +423,25 @@ def _plain_answer_problems(decisions: Any) -> list[str]:
     known = ", ".join(DECISION_VERBS)
     if not isinstance(decisions, list) or not decisions:
         return [f"the answer has no decision; send one of: {known}"]
-    return [
-        f"decision {i + 1}: {d!r} is not a known decision; its type must be one of: {known}"
-        for i, d in enumerate(decisions)
-        if not isinstance(d, dict) or normalize_decision(d.get("type")) is None
-    ]
+    problems: list[str] = []
+    for i, d in enumerate(decisions):
+        verb = normalize_decision(d.get("type")) if isinstance(d, dict) else None
+        if verb is None:
+            problems.append(
+                f"decision {i + 1}: {d!r} is not a known decision; its type must be one of: {known}"
+            )
+        elif verb == "edit":
+            # Without the values there is nothing to hand the graph, and a plain yes would
+            # run the action as it was first asked (gh #301). Nor can {} answer it:
+            # LangGraph takes an empty dict for "no answer" and asks again.
+            edited = d.get("edited_action")
+            args = edited.get("args") if isinstance(edited, dict) else None
+            if not isinstance(args, dict) or not args:
+                problems.append(
+                    f'decision {i + 1}: edit needs the new values: '
+                    '"edited_action": {"args": {"<name>": <value>}}'
+                )
+    return problems
 
 
 def decision_problems(resume: Any, interrupt: Any) -> list[str]:

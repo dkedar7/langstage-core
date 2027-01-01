@@ -147,11 +147,13 @@ class _Message:
 _STARTS = ("TextMessageStartEvent", "ReasoningMessageStartEvent")
 _DELTAS = ("TextMessageContentEvent", "ReasoningMessageContentEvent")
 _ENDS = ("TextMessageEndEvent", "ReasoningMessageEndEvent")
-_FLUSH_FIRST = ("MessagesSnapshotEvent", "RunErrorEvent", "RunFinishedEvent")
+_FLUSH_FIRST = ("RunErrorEvent", "RunFinishedEvent")
 
 
 async def one_message_at_a_time(
-    events: AsyncIterator[Any], ids_of: Any = lambda mid: (mid,)
+    events: AsyncIterator[Any],
+    ids_of: Any = lambda mid: (mid,),
+    running: Any = lambda: False,
 ) -> AsyncIterator[Any]:
     """Send overlapping messages one after the other, in the order they started.
 
@@ -160,7 +162,9 @@ async def one_message_at_a_time(
     results and progress pass straight through, except that a message goes out before
     its own tool call, and everything goes out before an approval or the end of the turn.
 
-    ``ids_of`` maps a message id to every id its model call used.
+    ``ids_of`` maps a message id to every id its model call used. ``running`` says whether
+    the graph is still going: a messages snapshot ends the turn only when it isn't (one is
+    also sent each time a different subgraph starts to stream, gh #299).
     """
     open_: dict[Any, _Message] = {}  # by (kind, id), in the order they started
     call_id: Any = None
@@ -222,7 +226,7 @@ async def one_message_at_a_time(
                         for out in msg.held:
                             yield out
                         msg.held = []
-            elif t in _FLUSH_FIRST or (
+            elif t in _FLUSH_FIRST or (t == "MessagesSnapshotEvent" and not running()) or (
                 t == "CustomEvent" and getattr(ev, "name", None) == "on_interrupt"
             ):
                 for out in ready(everything=True):
