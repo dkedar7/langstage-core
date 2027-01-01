@@ -100,3 +100,18 @@ async def test_a_graph_that_reads_the_list_gets_a_plain_dict():
 def test_a_payload_you_wrote_yourself_is_not_checked():
     assert decision_problems({"decisions": [{"type": "deny"}]}, "Send?") == []
     assert decision_problems(decisions_resume([{"type": "deny"}]), "Send?")
+
+
+@pytest.mark.parametrize("edit", [
+    {"amount": 10}, {}, {"edited_action": {"amount": 10}}, {"edited_action": {"args": {}}}])
+async def test_an_edit_without_its_values_is_not_a_yes(edit):
+    """gh #301: the graph got True, so the action ran as it was first asked."""
+    seen = []
+    agent = build_agent(graph({"question": "Refund?", "amount": 129.5}, seen))
+    await collect_event_frames(agent, "go", thread_id="t")
+    refused = await collect_event_frames(
+        agent, "", thread_id="t", resume=decisions_resume([{"type": "edit", **edit}]))
+    assert refused.outcome == "error" and "edited_action" in refused.error and seen == []
+    good = decisions_resume([{"type": "edit", "edited_action": {"args": {"amount": 10}}}])
+    await collect_event_frames(agent, "", thread_id="t", resume=good)
+    assert seen == [{"amount": 10}]

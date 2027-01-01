@@ -1315,12 +1315,18 @@ class _TurnStream:
         self._reasoning_owner: dict[str, str] = {}  # reasoning event id -> message id
         self._reasoning_runs: set = set()  # model calls that streamed reasoning
         self._model_run: str | None = None  # the model call streaming right now
+        self._model_message: str | None = None  # ...and the message it is streaming
         # How far the events read so far reach, to tell when the checkpoint is ahead of
-        # them (gh #291): the last top-level step with a finished node, the node runs
-        # still open (run id -> step), and the step of the checkpoint last read.
-        self._read_step: int | None = None
-        self._open_nodes: dict[str, int] = {}
+        # them (gh #291): for each graph, by its checkpoint namespace ("" is the outer
+        # one), the last step with a finished node; the node runs still open (run id ->
+        # namespace, step); and the step of the outer checkpoint last read.
+        self._read_steps: dict[str, int] = {}
+        self._open_nodes: dict[str, tuple[str, int]] = {}
         self._checkpoint_step: int | None = None
+        self._base_step = -1  # ...and when the turn began
+        self._unread_ids: set = set()  # messages of subgraph steps not read yet (gh #300)
+        # Whether the graph itself is still running, from its own start and end events.
+        self.running = False
 
     def this_turn(self, messages) -> list:
         """``messages`` minus those already in the checkpoint before this run.
@@ -1414,6 +1420,8 @@ class _TurnStream:
         meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
         data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
         node = meta.get("langgraph_node")
+        if kind in ("on_chain_start", "on_chain_end") and raw.get("parent_ids") == []:
+            self.running = kind == "on_chain_start"
         if node and raw.get("name") == node:
             self._note_progress(kind, raw.get("run_id"), meta)
         if kind in ("on_chat_model_stream", "on_chat_model_end"):
@@ -1424,6 +1432,7 @@ class _TurnStream:
                 self._model_run = str(raw["run_id"])
                 chunk = data.get("chunk")
                 chunk_id = chunk.get("id") if isinstance(chunk, dict) else getattr(chunk, "id", None)
+                self._model_message = str(chunk_id) if chunk_id is not None else None
                 if node and chunk_id is not None:
                     # Known now, not at the node's end: with parallel branches the
                     # current step can be another node's (gh #295).
@@ -1446,28 +1455,35 @@ class _TurnStream:
                             self._keep_update_messages(name, update)
 
     def _note_progress(self, kind, run_id, meta) -> None:
-        """Follow which top-level steps the reader has seen start and finish (gh #291)."""
+        """Follow which steps the reader has seen start and finish (gh #291)."""
         step = meta.get("langgraph_step")
-        ns = meta.get("langgraph_checkpoint_ns") or ""
-        if not isinstance(step, int) or run_id is None or "|" in ns:
-            return  # "|" joins a subgraph's namespace to its parent's; it counts its own steps
+        # A node's namespace is its graph's, then "|", then its own; each graph counts
+        # its own steps.
+        graph = (meta.get("langgraph_checkpoint_ns") or "").rpartition("|")[0]
+        if not isinstance(step, int) or run_id is None:
+            return
         if kind == "on_chain_start":
-            self._open_nodes[str(run_id)] = step
+            self._open_nodes[str(run_id)] = (graph, step)
         elif kind == "on_chain_end" and self._open_nodes.pop(str(run_id), None) is not None:
-            self._read_step = max(step, self._read_step or 0)
+            self._read_steps[graph] = max(step, self._read_steps.get(graph, 0))
 
-    def _checkpoint_is_ahead(self) -> bool:
-        """Whether the checkpoint holds a step whose events haven't been read yet.
+    def _checkpoint_is_ahead(self, graph: str = "", at: int | None = None) -> bool:
+        """Whether a graph's checkpoint, at step ``at``, holds a step whose events haven't
+        been read yet.
 
         The graph runs ahead of whoever reads it, always so with an async saver. What
         such a step wrote is not a finished message the stream missed: its own events
         are on their way, with the tool's artifact and timing, in the right order.
         """
-        if self._checkpoint_step is None or self._read_step is None:
+        at = at if graph else self._checkpoint_step
+        read = self._read_steps.get(graph)
+        if at is None:
             return False
-        return self._checkpoint_step > self._read_step or any(
-            step <= self._checkpoint_step for step in self._open_nodes.values()
-        )
+        if read is None:
+            # Nothing finished yet, so whatever a step has saved this turn is still to be
+            # read (gh #300).
+            return bool(graph) or at > self._base_step
+        return at > read or any(g == graph and step <= at for g, step in self._open_nodes.values())
 
     def _note_model_ids(self, run_id, *messages) -> None:
         """Record the id of a model call's chunk (or its finished message) under the
@@ -1556,6 +1572,7 @@ class _TurnStream:
         # finished message inside it surfaced after its own tool calls, and an error
         # inside it dropped everything it had said and done (gh #240). Append the
         # running subgraphs' messages (by id; the parent later carries the same ids).
+        self._unread_ids = set()
         try:
             seen = {str(m.id) for m in out if getattr(m, "id", None) is not None}
             for sub in await self._subgraph_states(aget_state, state):
@@ -1563,12 +1580,18 @@ class _TurnStream:
                 sub_msgs = sub_values.get("messages") if isinstance(sub_values, dict) else None
                 if not isinstance(sub_msgs, (list, tuple)):
                     continue
+                conf = (getattr(sub, "config", None) or {}).get("configurable") or {}
+                unread = self._checkpoint_is_ahead(
+                    conf.get("checkpoint_ns") or "",
+                    (getattr(sub, "metadata", None) or {}).get("step"))
                 for m in sub_msgs:
                     mid = getattr(m, "id", None)
                     if mid is None or str(mid) in seen:
                         continue
                     seen.add(str(mid))
                     out.append(m)
+                    if unread:
+                        self._unread_ids.add(str(mid))
         except Exception:  # noqa: BLE001 - best-effort
             pass
         return out
@@ -1640,6 +1663,9 @@ class _TurnStream:
         if not final and self._checkpoint_is_ahead():
             # Every step already read has reported its messages (``_note_update``).
             fresh = [m for m in fresh if str(m.id) in self._node_by_message]
+        if not final:
+            fresh = [m for m in fresh
+                     if str(m.id) not in self._unread_ids or str(m.id) in self._node_by_message]
         new = [_as_snapshot_message(m) for m in fresh]
         if not new:
             return
@@ -1719,6 +1745,8 @@ class _TurnStream:
             # A turn stopped mid-tool left calls without results (gh #237).
             await _answer_cancelled_tool_calls(self.agent, self.thread_id)
         base = await self._checkpoint_messages()
+        if self._checkpoint_step is not None:
+            self._base_step = self._checkpoint_step
         if base is not None:
             self._pre_ids = {str(m.id) for m in base if getattr(m, "id", None) is not None}
         _install_run_failure_capture()
@@ -1730,7 +1758,13 @@ class _TurnStream:
                 if t == "RawEvent":
                     self._on_raw(getattr(ev, "event", None))
                 elif t in ("StepFinishedEvent", "MessagesSnapshotEvent", "RunErrorEvent"):
-                    async for synth in self._flush(final=t != "StepFinishedEvent"):
+                    # A snapshot ends the turn only once the graph has finished. The
+                    # adapter also sends one each time a different subgraph starts to
+                    # stream; taking that for the end sent a tool's result before its own
+                    # events were read, so a finished call started again (gh #300).
+                    final = t == "RunErrorEvent" or (
+                        t == "MessagesSnapshotEvent" and not self.running)
+                    async for synth in self._flush(final=final):
                         yield synth
                     if t == "RunErrorEvent" and failure:
                         # The graph raised and ag-ui-langgraph turned it into this event:
@@ -1750,6 +1784,9 @@ class _TurnStream:
                         continue  # sent whole from the checkpoint; don't send it again
                     if getattr(ev, "message_id", None) is not None:
                         self.reasoning_event_ids.add(ev.message_id)
+                        if self._model_message is not None:
+                            self._reasoning_owner.setdefault(
+                                str(ev.message_id), self._model_message)
                 elif t in ("ToolCallStartEvent", "ToolCallArgsEvent", "ToolCallEndEvent",
                            "ToolCallChunkEvent"):
                     tcid = getattr(ev, "tool_call_id", None)
@@ -2575,7 +2612,9 @@ async def iter_event_frames(
         # node can error — shared with iter_chunk_frames and the served endpoint
         # (gh #140, langstage-cli #119, langstage-vscode #105/#108).
         stream = _TurnStream(agent, run_input)
-        async for ev in one_message_at_a_time(stream.events(), stream.ids_of):  # gh #295
+        async for ev in one_message_at_a_time(
+            stream.events(), stream.ids_of, lambda: stream.running
+        ):  # gh #295
             t = type(ev).__name__
             if t == "StepStartedEvent":
                 step = getattr(ev, "step_name", None)
@@ -2684,7 +2723,7 @@ async def iter_event_frames(
                 fields = progress_fields(ev, current_node)
                 if fields is not None:
                     yield {"type": "progress", **fields}
-            elif t == "MessagesSnapshotEvent":
+            elif t == "MessagesSnapshotEvent" and not stream.running:
                 # The final snapshot carries every message the turn produced. Emit the
                 # ones NOT already streamed — content, tool calls, AND tool results —
                 # via the shared _snapshot_items walk, so a non-streaming turn renders
@@ -2887,7 +2926,9 @@ async def iter_chunk_frames(
         # Finished messages surface at the step that produced them (see _TurnStream;
         # gh #140, langstage-cli #119, langstage-vscode #105/#108).
         stream = _TurnStream(agent, run_input)
-        async for ev in one_message_at_a_time(stream.events(), stream.ids_of):  # gh #295
+        async for ev in one_message_at_a_time(
+            stream.events(), stream.ids_of, lambda: stream.running
+        ):  # gh #295
             t = type(ev).__name__
             if t == "StepStartedEvent":
                 step = getattr(ev, "step_name", None)
@@ -2991,7 +3032,7 @@ async def iter_chunk_frames(
                     yield {"status": "streaming", "progress": fields["data"],
                            "name": fields["name"], "text": fields["text"],
                            "node": fields["node"]}
-            elif t == "MessagesSnapshotEvent":
+            elif t == "MessagesSnapshotEvent" and not stream.running:
                 # Emit the not-yet-streamed content, tool calls, AND tool results from
                 # the final snapshot via the shared _snapshot_items walk. Before gh #91
                 # this branch yielded only text and dropped empty-content messages, so a

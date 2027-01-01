@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.1.3] - 2027-01-01
+
+### Fixed
+- **An edit without its new values is refused, not taken as a yes** (gh #301). On a plain
+  `interrupt(...)`, `{"type": "edit", "amount": 10}` gave the graph `True`, so the action ran
+  with the values it was first asked with. The answer needs
+  `"edited_action": {"args": {...}}` with at least one value; otherwise the approval stays
+  pending and the error says what is missing.
+- **Agents added as graph nodes get the same care as plain nodes** (gh #299, #300). The
+  adapter sends a messages snapshot each time a different subgraph starts to stream, and core
+  took it for the end of the turn:
+  - Parallel agents still printed their replies mixed word by word.
+  - With an async SQLite checkpointer, a sub-agent's approved tool call was announced again
+    after it had finished, so the web app showed a second card that never stopped spinning.
+    Its result now keeps its artifact and duration too.
+- Reasoning from branches that stream at the same time names the right `node` (gh #279).
+
 ## [1.1.2] - 2026-12-31
 
 ### Fixed
