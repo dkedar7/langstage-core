@@ -4,24 +4,46 @@
 
 # langstage-core
 
-The shared core behind the **[LangStage](https://github.com/dkedar7/langstage) family**: a host layer for LangGraph agents (spec-loading + layered config), an in-process **AG-UI** bridge that streams any `CompiledGraph` to a frontend, an async task-delegation engine, and interrupt-aware input helpers. Write your agent once — any LangGraph `CompiledGraph` — and every LangStage surface runs it the same way.
+**Put your LangGraph agent in your own app.** One loop gives you its text, tool calls, progress and approvals as plain dicts, from any `CompiledGraph`. It is also the shared core of the [LangStage family](#every-stage-for-your-langgraph-agent): the same graph runs on the web, in the terminal, JupyterLab and VS Code.
 
-> **1.0 — renamed from `langgraph-stream-parser`.** The old `StreamParser` / `events` / `event_to_dict` event layer was retired in favor of the AG-UI wire (see [Migrating](#migrating-from-langgraph-stream-parser) and [ADR 0003](docs/adr/0003-deprecate-the-event-layer.md)). The old `import langgraph_stream_parser` keeps working **as long as the separate `langgraph-stream-parser` compat package stays installed** (it re-exports `langstage_core`); a fresh install of `langstage-core` alone does not provide it.
+- **One stream to render.** Text, reasoning, tool calls with their results and timings, progress and approvals arrive in order. Parallel branches don't mix their words.
+- **Approvals you can trust.** An answer your graph can't use is refused with the reason, and the approval stays open. It is never taken as a yes.
+- **Background work.** Hand the agent a task, let it stop and ask, and read the result later.
+- **A standard endpoint.** `langstage-agui -a my_agent.py:graph` serves the graph over [AG-UI](https://docs.ag-ui.com).
 
-## Every stage for your LangGraph agent
+Only need text tokens in a script? LangGraph's own `graph.astream(..., stream_mode="messages")` is enough.
 
-`langstage-core` is the shared core of the **LangStage family**: write your agent once — any LangGraph `CompiledGraph` — and run it on every stage with the same spec string (`module:attr` or `path/to/file.py:attr`), the same `langstage.toml` config file, and the same `LANGSTAGE_*` environment variables. (The pre-rename `deepagents.toml` / `DEEPAGENT_*` vocabulary still resolves as a deprecated fallback.)
+### See it do a real task
 
-| Stage | Package | Try it |
-|---|---|---|
-| Web app | [langstage](https://github.com/dkedar7/langstage) | `langstage run --agent my_agent.py:graph` |
-| JupyterLab | [langstage-jupyter](https://github.com/dkedar7/langstage-jupyter) | `pip install langstage-jupyter`, then the chat sidebar in `jupyter lab` |
-| Terminal | [langstage-cli](https://github.com/dkedar7/langstage-cli) | `langstage-cli -a my_agent.py:graph` |
-| VS Code | [langstage-vscode](https://github.com/dkedar7/langstage-vscode) | chat participant + stdio sidecar |
-| Reference agent | [langstage-hermes](https://github.com/dkedar7/langstage-hermes) | `LANGSTAGE_AGENT_SPEC=langstage_hermes.agent:graph` on any stage |
-| Shared core | langstage-core | **you are here** |
+[`examples/overdue_reminders.py`](https://github.com/dkedar7/langstage-core/blob/main/examples/overdue_reminders.py) finds overdue invoices, drafts a reminder for each, and sends nothing until you have answered. No API key needed:
 
-📖 **Full documentation:** <https://dkedar7.github.io/langstage-docs/>
+```bash
+pip install "langstage-core[agui]"
+curl -O https://raw.githubusercontent.com/dkedar7/langstage-core/main/examples/overdue_reminders.py
+python overdue_reminders.py
+```
+
+```text
+· Invoice 1041 (Acme) is 34 days late
+· Invoice 1043 (Corner Cafe) is 7 days late
+
+  To: ap@acme.example
+  Invoice 1041 is overdue
+  Hello Acme,
+  Invoice 1041 for $1200.00 was due on 2026-12-01, 34 days ago.
+  Could you let us know when to expect payment?
+Send it? [y / n / type a new text] y
+
+  To: owner@cornercafe.example
+  Invoice 1043 is overdue
+  Hello Corner Cafe,
+  Invoice 1043 for $86.00 was due on 2026-12-28, 7 days ago.
+  Could you let us know when to expect payment?
+Send it? [y / n / type a new text] n
+Sent: ap@acme.example
+```
+
+The graph is ordinary LangGraph with an `interrupt()`. The host is one `async for` loop of about 20 lines: copy it and replace the `print` calls with your own UI.
 
 ## Installation
 
@@ -272,6 +294,23 @@ is_allowed_decision("ignore", allowed)          # True       (ignore == reject)
 **A message sent while an approval is pending is not delivered.** The thread stays paused: the pending `interrupt` is sent again and the message is not added to the thread. Since 1.0.79 those `interrupt` frames and the terminal `complete` carry `message_dropped: true` (and `TurnResult.message_dropped` is `True`), so a surface can tell the user to answer the approval first and then send the message again.
 
 **One turn at a time per thread (since 1.0.80).** A second answer that arrives while the first is still being carried out (a double click, a second tab) is refused with `NothingToResumeError`, so the approved step runs once. A second message waits for the running turn, then runs. `SessionAdapter.submit_decisions` raises the same error and leaves the running turn alone. This covers one process and graphs with a checkpointer; several workers sharing a durable checkpointer need their own lock. If you stop reading a stream before it ends (a `break`, or an exception in the loop) and keep a reference to it, call `await frames.aclose()`. Otherwise it holds its thread until it has sat unread for 5 seconds and another message needs the thread; that message then goes ahead and the unread turn is stopped.
+
+## Every stage for your LangGraph agent
+
+`langstage-core` is the shared core of the **LangStage family**: write your agent once — any LangGraph `CompiledGraph` — and run it on every stage with the same spec string (`module:attr` or `path/to/file.py:attr`), the same `langstage.toml` config file, and the same `LANGSTAGE_*` environment variables. (The pre-rename `deepagents.toml` / `DEEPAGENT_*` vocabulary still resolves as a deprecated fallback.)
+
+| Stage | Package | Try it |
+|---|---|---|
+| Web app | [langstage](https://github.com/dkedar7/langstage) | `langstage run --agent my_agent.py:graph` |
+| JupyterLab | [langstage-jupyter](https://github.com/dkedar7/langstage-jupyter) | `pip install langstage-jupyter`, then the chat sidebar in `jupyter lab` |
+| Terminal | [langstage-cli](https://github.com/dkedar7/langstage-cli) | `langstage-cli -a my_agent.py:graph` |
+| VS Code | [langstage-vscode](https://github.com/dkedar7/langstage-vscode) | chat participant + stdio sidecar |
+| Reference agent | [langstage-hermes](https://github.com/dkedar7/langstage-hermes) | `LANGSTAGE_AGENT_SPEC=langstage_hermes.agent:graph` on any stage |
+| Shared core | langstage-core | **you are here** |
+
+📖 **Full documentation:** <https://dkedar7.github.io/langstage-docs/>
+
+> **1.0 — renamed from `langgraph-stream-parser`.** The old `StreamParser` / `events` / `event_to_dict` event layer was retired in favor of the AG-UI wire (see [Migrating](#migrating-from-langgraph-stream-parser) and [ADR 0003](docs/adr/0003-deprecate-the-event-layer.md)). The old `import langgraph_stream_parser` keeps working **as long as the separate `langgraph-stream-parser` compat package stays installed** (it re-exports `langstage_core`); a fresh install of `langstage-core` alone does not provide it.
 
 ## What's in the box
 
