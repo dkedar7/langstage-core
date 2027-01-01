@@ -9,7 +9,7 @@
 - **One stream to render.** Text, reasoning, tool calls with their results and timings, progress and approvals arrive in order. Parallel branches don't mix their words.
 - **Approvals you can trust.** An answer your graph can't use is refused with the reason, and the approval stays open. It is never taken as a yes.
 - **Background work.** Hand the agent a task, let it stop and ask, and read the result later.
-- **A standard endpoint.** `langstage-agui -a my_agent.py:graph` serves the graph over [AG-UI](https://docs.ag-ui.com).
+- **A standard endpoint.** `langstage-agui --agent my_agent.py:graph` serves the graph over [AG-UI](https://docs.ag-ui.com).
 
 Only need text tokens in a script? LangGraph's own `graph.astream(..., stream_mode="messages")` is enough.
 
