@@ -64,7 +64,9 @@ def write_body(row: dict, late: int) -> str:
     from langchain.chat_models import init_chat_model
 
     ask = f"Write a polite payment reminder to {row['customer']}, three sentences at most. {facts}"
-    return init_chat_model(os.environ["MODEL"]).invoke(ask).text
+    # "nostream": the draft is shown for approval, so it shouldn't also stream as the reply.
+    model = init_chat_model(os.environ["MODEL"]).with_config(tags=["nostream"])
+    return model.invoke(ask).text
 
 
 def review(state: State) -> dict:
@@ -107,8 +109,15 @@ graph = builder.compile()
 # ── the host ─────────────────────────────────────────────────────────
 
 
-def decide(email: dict) -> dict:
+def decide(request: dict | str) -> dict:
     """Ask about one email: y sends it, n doesn't, anything else replaces its text."""
+    if not isinstance(request, dict) or "args" not in request:
+        # Not this agent, but yours may ask a plain interrupt("How many people?").
+        answer = input(f"\n{request} [y / n / type an answer] ").strip()
+        if answer.lower() in ("y", "n", ""):
+            return {"type": "approve" if answer.lower() == "y" else "reject"}
+        return {"type": "respond", "message": answer}
+    email = request["args"]
     print(f"\n  To: {email['to']}\n  {email['subject']}\n  " + email["body"].replace("\n", "\n  "))
     answer = input("Send it? [y / n / type a new text] ").strip()
     if answer.lower() in ("y", "n", ""):
@@ -125,14 +134,15 @@ async def main() -> None:
             if frame["type"] == "progress":
                 print("·", frame["text"])
             elif frame["type"] == "content":
-                print(frame["content"])
+                print(frame["content"], end="", flush=True)  # a model sends a few words at a time
             elif frame["type"] == "interrupt":
                 pending = frame["action_requests"]
             elif frame["type"] == "error":
                 raise SystemExit(frame["error"])
         if not pending:
+            print()
             break
-        message, resume = "", decisions_resume([decide(request["args"]) for request in pending])
+        message, resume = "", decisions_resume([decide(request) for request in pending])
 
 
 if __name__ == "__main__":

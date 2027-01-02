@@ -5,6 +5,8 @@
 ### Docs
 - The README starts with what the library does for you and a complete task to run,
   `examples/overdue_reminders.py`: an agent that drafts emails and waits for your answer on each.
+- That example's loop works when you copy it: text from a model prints as it streams instead of
+  one word per line, and a plain `interrupt("Send it?")` is asked instead of crashing (gh #304).
 
 ## [1.1.3] - 2027-01-01
 
